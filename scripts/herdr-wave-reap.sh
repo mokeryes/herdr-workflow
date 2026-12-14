@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# herdr-wave-reap.sh — Atomic merge, Tab close, Worktree/Branch cleanup & settings.json scrubber (v2.2)
+# herdr-wave-reap.sh — Atomic merge, Tab close, Worktree/Branch cleanup & settings.json scrubber (v2.3)
 # Usage:
-#   herdr-wave-reap.sh --state <wave_state.json> [--slugs a,b] [--no-merge]
+#   herdr-wave-reap.sh --state <wave_state.json> [--slugs a,b] [--no-merge] [--keep-tabs]
 #   herdr-wave-reap.sh --prune-stale-settings
 set -euo pipefail
 
 STATE_FILE=""
 SLUGS_FILTER=""
 NO_MERGE=0
+KEEP_TABS=0
 PRUNE_ONLY=0
 SETTINGS_JSON="$HOME/.gemini/antigravity-cli/settings.json"
 
@@ -16,6 +17,7 @@ while [[ $# -gt 0 ]]; do
     --state)                STATE_FILE="$2"; shift 2 ;;
     --slugs)                SLUGS_FILTER="$2"; shift 2 ;;
     --no-merge)             NO_MERGE=1; shift 1 ;;
+    --keep-tabs)            KEEP_TABS=1; shift 1 ;;
     --prune-stale-settings) PRUNE_ONLY=1; shift 1 ;;
     -h|--help)
       sed -n '2,6p' "$0"
@@ -95,7 +97,6 @@ for (( i=0; i<COUNT; i++ )); do
   SLUG=$(jq -r ".workers[$i].slug" "$STATE_FILE")
   match_slug "$SLUG" || continue
 
-  STATUS=$(jq -r ".workers[$i].status" "$STATE_FILE")
   BRANCH=$(jq -r ".workers[$i].branch" "$STATE_FILE")
   WT=$(jq -r ".workers[$i].worktree" "$STATE_FILE")
   NO_WT=$(jq -r ".workers[$i].no_worktree" "$STATE_FILE")
@@ -112,6 +113,11 @@ for (( i=0; i<COUNT; i++ )); do
       continue
     fi
     echo "MERGED [$SLUG] <- $BRANCH"
+  fi
+
+  if [[ "$KEEP_TABS" -eq 1 ]]; then
+    echo "KEPT_TAB [$SLUG]: $TAB_ID (worktree $WT preserved for inspection; run with --no-merge later to clean up)"
+    continue
   fi
 
   if [[ -n "$TAB_ID" && "$TAB_ID" != "null" ]]; then
@@ -138,4 +144,8 @@ for (( i=0; i<COUNT; i++ )); do
 done
 
 git -C "$REPO" worktree prune >/dev/null 2>&1 || true
-scrub_settings "${REMOVED_WTS[@]}"
+if (( ${#REMOVED_WTS[@]} > 0 )); then
+  scrub_settings "${REMOVED_WTS[@]}"
+else
+  scrub_settings
+fi

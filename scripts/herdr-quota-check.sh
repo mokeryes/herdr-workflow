@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# herdr-quota-check.sh — Zero-token dual-bucket quota checker for Herdr Workflow v2.2
+# herdr-quota-check.sh — Zero-token dual-bucket quota checker for Herdr Workflow v2.3
 # Reads `agy usage --json` and emits the 3p zone (green/yellow/red) + recommended routing.
 set -euo pipefail
 

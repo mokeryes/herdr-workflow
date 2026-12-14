@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# herdr-wave-watch.sh — Zero-token wave watcher with automatic 3p->Gemini lossless failover (v2.2)
+# herdr-wave-watch.sh — Zero-token wave watcher for explicit Herdr agy Tabs + 3p->Gemini failover (v2.3)
 # Usage:
-#   herdr-wave-watch.sh --state <wave_state.json> [--poll 5] [--max-wait 1800] [--no-auto-failover]
+#   herdr-wave-watch.sh --state <wave_state.json> [--poll 5] [--max-wait 2400] [--stall-strikes 6] [--no-auto-failover]
 #
 # Run this as a SINGLE background command (`WaitMsBeforeAsync: 500`) after `herdr-wave-start.sh`,
 # then end the Main Session turn so the system wakes Main Session ONCE with a compact summary.
+# Reading pane/agent state via `herdr agent get/read` does NOT steal focus or disturb the user
+# switching across Herdr Tabs.
 set -euo pipefail
 
 STATE_FILE=""
 POLL_SEC=5
-MAX_WAIT=1800
+MAX_WAIT=2400
+STALL_STRIKES=6
 AUTO_FAILOVER=1
 
 while [[ $# -gt 0 ]]; do
@@ -17,9 +20,10 @@ while [[ $# -gt 0 ]]; do
     --state)            STATE_FILE="$2"; shift 2 ;;
     --poll)             POLL_SEC="$2"; shift 2 ;;
     --max-wait)         MAX_WAIT="$2"; shift 2 ;;
+    --stall-strikes)    STALL_STRIKES="$2"; shift 2 ;;
     --no-auto-failover) AUTO_FAILOVER=0; shift 1 ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -67,14 +71,19 @@ trigger_3p_failover() {
   no_wt=$(jq -r ".workers[$idx].no_worktree" "$STATE_FILE")
   scratch=$(jq -r ".scratch_dir" "$STATE_FILE")
 
-  # Stop stuck interactive agent if applicable (keep Tab & Pane intact)
-  if [[ "$launch_mode" == "interactive" && -n "$agent_name" ]]; then
-    herdr agent send-keys "$agent_name" ctrl+c >/dev/null 2>&1 || true
-    sleep 1
-    herdr agent send-keys "$agent_name" ctrl+d >/dev/null 2>&1 || true
-    sleep 1
-    herdr agent send-keys "$agent_name" ctrl+d >/dev/null 2>&1 || true
-    sleep 1
+  # Stop stuck interactive 3p agent cleanly while keeping the user's Herdr Tab & Pane intact
+  if [[ "$launch_mode" == "interactive" ]]; then
+    for _attempt in 1 2; do
+      if ! herdr agent get "$pane_id" >/dev/null 2>&1; then
+        break
+      fi
+      herdr agent send-keys "$pane_id" ctrl+c >/dev/null 2>&1 || true
+      sleep 1
+      herdr agent send-keys "$pane_id" ctrl+d >/dev/null 2>&1 || true
+      sleep 1
+      herdr agent send-keys "$pane_id" ctrl+d >/dev/null 2>&1 || true
+      sleep 1
+    done
   fi
 
   local wip_sha="$base_sha"
@@ -100,35 +109,70 @@ trigger_3p_failover() {
 EOF
 
   rm -f "$exit_file" "$done_file"
-  cat > "$relay_script" <<EOF
+  local now_ep
+  now_ep="$(date +%s)"
+
+  if [[ "$launch_mode" == "interactive" ]]; then
+    local relay_name="$agent_name"
+    if [[ -z "$relay_name" ]]; then
+      local clean_slug
+      clean_slug=$(tr '[:upper:]' '[:lower:]' <<< "$slug" | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
+      relay_name="w-${clean_slug:0:24}-r"
+    fi
+    if herdr agent get "$relay_name" >/dev/null 2>&1; then
+      relay_name="${relay_name:0:27}-r1"
+    fi
+    # Relaunch explicit interactive agy TUI inside the SAME Herdr Tab so the user can continue watching
+    herdr agent start "$relay_name" --kind agy --pane "$pane_id" --timeout 10000 -- \
+      --model "Gemini 4 Neon (High)" --mode auto \
+      -i "请立即读取并执行 ${relay_prompt}；完成后将完工信标写入 ${done_file}。" >/dev/null 2>&1 || true
+
+    local tmp="${STATE_FILE}.tmp"
+    jq --argjson idx "$idx" --arg wip "$wip_sha" --arg an "$relay_name" --argjson ep "$now_ep" \
+      '.workers[$idx].status = "running_relayed"
+       | .workers[$idx].bucket = "gemini"
+       | .workers[$idx].model = "Gemini 4 Neon (High)"
+       | .workers[$idx].launch_mode = "interactive"
+       | .workers[$idx].agent_name = $an
+       | .workers[$idx].started_epoch = $ep
+       | .workers[$idx].idle_strikes = 0
+       | .workers[$idx].last_vis_hash = ""
+       | .workers[$idx].failover_count += 1
+       | .workers[$idx].failover_wip_sha = $wip' \
+      "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+  else
+    cat > "$relay_script" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
 cd $(printf '%q' "$wt")
-agy --model 'Gemini 4 Neon (High)' --mode auto --effort high --print-timeout 15m \
+agy --model 'Gemini 4 Neon (High)' --mode auto --print-timeout 15m \
     -p $(printf '%q' "请立即读取并执行 ${relay_prompt}") \
     --output-format json > $(printf '%q' "$res_file") 2> $(printf '%q' "$err_file")
 EC=\$?
 printf '%s\n' "\$EC" > $(printf '%q' "$exit_file")
 exit "\$EC"
 EOF
-  chmod +x "$relay_script"
-  herdr pane run "$pane_id" "bash $(printf '%q' "$relay_script")" >/dev/null
+    chmod +x "$relay_script"
+    herdr pane run "$pane_id" "bash $(printf '%q' "$relay_script")" >/dev/null
 
-  local tmp="${STATE_FILE}.tmp"
-  jq --argjson idx "$idx" --arg wip "$wip_sha" \
-    '.workers[$idx].status = "running_relayed"
-     | .workers[$idx].bucket = "gemini"
-     | .workers[$idx].model = "Gemini 4 Neon (High)"
-     | .workers[$idx].launch_mode = "headless"
-     | .workers[$idx].failover_count += 1
-     | .workers[$idx].failover_wip_sha = $wip' \
-    "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+    local tmp="${STATE_FILE}.tmp"
+    jq --argjson idx "$idx" --arg wip "$wip_sha" --argjson ep "$now_ep" \
+      '.workers[$idx].status = "running_relayed"
+       | .workers[$idx].bucket = "gemini"
+       | .workers[$idx].model = "Gemini 4 Neon (High)"
+       | .workers[$idx].launch_mode = "headless"
+       | .workers[$idx].started_epoch = $ep
+       | .workers[$idx].failover_count += 1
+       | .workers[$idx].failover_wip_sha = $wip' \
+      "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+  fi
 }
 
 DEADLINE=$(( $(date +%s) + MAX_WAIT ))
 WAKE_REASON="all_finished"
 
 while true; do
+  NOW_EPOCH="$(date +%s)"
   COUNT=$(jq '.workers | length' "$STATE_FILE")
   ACTIVE=0
   IMMEDIATE_WAKE=0
@@ -146,12 +190,17 @@ while true; do
     NO_WT=$(jq -r ".workers[$i].no_worktree" "$STATE_FILE")
     WT=$(jq -r ".workers[$i].worktree" "$STATE_FILE")
     BASE_SHA=$(jq -r ".workers[$i].base_sha" "$STATE_FILE")
+    PANE_ID=$(jq -r ".workers[$i].pane_id" "$STATE_FILE")
     DONE_FILE=$(jq -r ".workers[$i].done_file" "$STATE_FILE")
     RES_FILE=$(jq -r ".workers[$i].result_file" "$STATE_FILE")
     ERR_FILE=$(jq -r ".workers[$i].err_file" "$STATE_FILE")
     EXIT_FILE=$(jq -r ".workers[$i].exit_file" "$STATE_FILE")
     ANAME=$(jq -r ".workers[$i].agent_name" "$STATE_FILE")
-    STRIKES=$(jq -r ".workers[$i].idle_strikes" "$STATE_FILE")
+    STRIKES=$(jq -r ".workers[$i].idle_strikes // 0" "$STATE_FILE")
+    LAST_HASH=$(jq -r ".workers[$i].last_vis_hash // \"\"" "$STATE_FILE")
+    STARTED_EP=$(jq -r ".workers[$i].started_epoch // 0" "$STATE_FILE")
+    TIMEOUT_SEC=$(jq -r ".workers[$i].timeout_sec // 900" "$STATE_FILE")
+    ELAPSED=$(( STARTED_EP > 0 ? NOW_EPOCH - STARTED_EP : 0 ))
 
     NEW_STATUS=""
     if [[ "$LMODE" == "headless" ]]; then
@@ -191,15 +240,37 @@ while true; do
         fi
       fi
     else
-      # Interactive (-i) 3-way wakeup gate
-      AG_INFO=$(herdr agent get "$ANAME" 2>/dev/null || echo '{}')
-      AG_STATE=$(jq -r '.result.agent.agent_status // "unknown"' <<< "$AG_INFO")
-      VIS=$(herdr agent read "$ANAME" --source visible --lines 25 2>/dev/null || true)
+      # Explicit interactive agy TUI Tab monitoring (non-focus-stealing)
+      AG_INFO=$(herdr agent get "$PANE_ID" 2>/dev/null || { [[ -n "$ANAME" ]] && herdr agent get "$ANAME" 2>/dev/null; } || echo '{}')
+      RAW_STATE=$(jq -r '.result.agent.agent_status // empty' <<< "$AG_INFO")
+      HAS_LIVE_AGENT=0
+      AG_STATE="unknown"
+      if [[ -n "$RAW_STATE" ]]; then
+        HAS_LIVE_AGENT=1
+        AG_STATE="$RAW_STATE"
+      fi
+
+      if [[ "$HAS_LIVE_AGENT" -eq 1 ]]; then
+        VIS=$(herdr agent read "$PANE_ID" --source visible --lines 30 2>/dev/null || herdr pane read "$PANE_ID" --source visible --lines 30 2>/dev/null || true)
+      else
+        VIS=$(herdr pane read "$PANE_ID" --source recent-unwrapped --lines 40 2>/dev/null || true)
+      fi
+
+      # Auto-unlock Trust dialog if a non-worktree path triggered it
+      if [[ "$HAS_LIVE_AGENT" -eq 1 ]] && grep -Fq "Do you trust the contents of this project?" <<< "$VIS"; then
+        herdr agent send-keys "$PANE_ID" enter >/dev/null 2>&1 || true
+        continue
+      fi
+
+      IS_GENERATING=0
+      if [[ "$AG_STATE" == "working" ]] || grep -qi "esc to cancel" <<< "$VIS"; then
+        IS_GENERATING=1
+      fi
 
       if [[ "$AG_STATE" == "blocked" ]]; then
         NEW_STATUS="blocked"
         IMMEDIATE_WAKE=1
-      elif [[ -s "$DONE_FILE" ]] && ! grep -qi "esc to cancel" <<< "$VIS"; then
+      elif [[ -s "$DONE_FILE" && "$IS_GENERATING" -eq 0 ]]; then
         CUR_SHA=$(git -C "$WT" rev-parse HEAD 2>/dev/null || echo "$BASE_SHA")
         DSTAT=$(jq -r '.status // "ok"' "$DONE_FILE" 2>/dev/null || echo "ok")
         if [[ "$DSTAT" == "failed" ]]; then
@@ -207,17 +278,81 @@ while true; do
           IMMEDIATE_WAKE=1
         elif [[ "$NO_WT" == "true" || "$CUR_SHA" != "$BASE_SHA" ]]; then
           NEW_STATUS="done"
+        else
+          NEW_STATUS="done_no_commit"
         fi
-      elif [[ "$AG_STATE" == "idle" || "$AG_STATE" == "done" ]] && ! grep -qi "esc to cancel" <<< "$VIS"; then
-        STRIKES=$((STRIKES + 1))
-        tmp="${STATE_FILE}.tmp"
-        jq --argjson idx "$i" --argjson s "$STRIKES" '.workers[$idx].idle_strikes = $s' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-        if [[ "$STRIKES" -ge 2 ]]; then
-          if [[ "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
-             is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
-            trigger_3p_failover "$i"
-            continue
+      elif [[ "$HAS_LIVE_AGENT" -eq 0 && "$ELAPSED" -ge 20 ]]; then
+        # agy process exited back to shell inside the Tab
+        if [[ "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
+           is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
+          trigger_3p_failover "$i"
+          continue
+        fi
+        if [[ -s "$DONE_FILE" ]]; then
+          DSTAT=$(jq -r '.status // "ok"' "$DONE_FILE" 2>/dev/null || echo "ok")
+          [[ "$DSTAT" == "failed" ]] && { NEW_STATUS="failed"; IMMEDIATE_WAKE=1; } || NEW_STATUS="done"
+        else
+          printf '%s\n' "$VIS" > "$ERR_FILE"
+          NEW_STATUS="failed"
+          IMMEDIATE_WAKE=1
+        fi
+      elif [[ "$TIMEOUT_SEC" -gt 0 && "$ELAPSED" -ge "$TIMEOUT_SEC" ]]; then
+        if [[ "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
+           is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
+          trigger_3p_failover "$i"
+          continue
+        fi
+        printf '%s\n' "$VIS" > "$ERR_FILE"
+        NEW_STATUS="timeout"
+        IMMEDIATE_WAKE=1
+      elif [[ "$MODE" == "plan" && "$IS_GENERATING" -eq 0 && "$ELAPSED" -ge 10 && ( "$AG_STATE" == "idle" || "$AG_STATE" == "done" ) ]]; then
+        RECENT_TXT=$(herdr agent read "$PANE_ID" --source recent-unwrapped --lines 220 2>/dev/null || herdr pane read "$PANE_ID" --source recent-unwrapped --lines 220 2>/dev/null || true)
+        if grep -Eq '^[[:space:]]*\[HERDR_PLAN_DONE\][[:space:]]*$' <<< "$RECENT_TXT"; then
+          printf '%s\n' "$RECENT_TXT" > "$RES_FILE"
+          NEW_STATUS="done"
+        else
+          VIS_HASH=$(shasum -a 256 <<< "$VIS" | awk '{print $1}')
+          if [[ "$VIS_HASH" == "$LAST_HASH" ]]; then
+            STRIKES=$((STRIKES + 1))
+          else
+            STRIKES=1
           fi
+          tmp="${STATE_FILE}.tmp"
+          jq --argjson idx "$i" --argjson s "$STRIKES" --arg h "$VIS_HASH" \
+            '.workers[$idx].idle_strikes = $s | .workers[$idx].last_vis_hash = $h' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+          if [[ "$STRIKES" -ge 3 && "$ELAPSED" -ge 15 ]]; then
+            if is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
+              printf '%s\n' "$VIS" > "$ERR_FILE"
+              NEW_STATUS="failed"
+              IMMEDIATE_WAKE=1
+            else
+              printf '%s\n' "$RECENT_TXT" > "$RES_FILE"
+              NEW_STATUS="done"
+            fi
+          fi
+        fi
+      elif [[ ( "$AG_STATE" == "idle" || "$AG_STATE" == "done" ) && "$IS_GENERATING" -eq 0 ]]; then
+        VIS_HASH=$(shasum -a 256 <<< "$VIS" | awk '{print $1}')
+        if [[ "$VIS_HASH" == "$LAST_HASH" ]]; then
+          STRIKES=$((STRIKES + 1))
+        else
+          STRIKES=1
+        fi
+        tmp="${STATE_FILE}.tmp"
+        jq --argjson idx "$i" --argjson s "$STRIKES" --arg h "$VIS_HASH" \
+          '.workers[$idx].idle_strikes = $s | .workers[$idx].last_vis_hash = $h' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+
+        # Fast 3p quota failover after 2 settled polls (~10s)
+        if [[ "$STRIKES" -ge 2 && "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
+           is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
+          trigger_3p_failover "$i"
+          continue
+        fi
+
+        # Declare stalled only after STALL_STRIKES consecutive identical idle snapshots (~30s default),
+        # preventing false alarms while background build/test tasks run inside agy TUI
+        if [[ "$STRIKES" -ge "$STALL_STRIKES" ]]; then
+          herdr pane read "$PANE_ID" --source recent-unwrapped --lines 50 > "$ERR_FILE" 2>/dev/null || true
           NEW_STATUS="stalled"
           IMMEDIATE_WAKE=1
         fi
@@ -244,7 +379,7 @@ while true; do
     WAKE_REASON="attention_required"
     break
   fi
-  if [[ "$(date +%s)" -ge "$DEADLINE" ]]; then
+  if [[ "$NOW_EPOCH" -ge "$DEADLINE" ]]; then
     WAKE_REASON="watch_timeout"
     break
   fi
@@ -258,23 +393,29 @@ for (( i=0; i<COUNT; i++ )); do
   SLUG=$(jq -r ".workers[$i].slug" "$STATE_FILE")
   STATUS=$(jq -r ".workers[$i].status" "$STATE_FILE")
   MODEL=$(jq -r ".workers[$i].model" "$STATE_FILE")
+  MODE=$(jq -r ".workers[$i].mode" "$STATE_FILE")
+  TAB_ID=$(jq -r ".workers[$i].tab_id" "$STATE_FILE")
+  PANE_ID=$(jq -r ".workers[$i].pane_id" "$STATE_FILE")
   FCOUNT=$(jq -r ".workers[$i].failover_count" "$STATE_FILE")
   WT=$(jq -r ".workers[$i].worktree" "$STATE_FILE")
   BASE_SHA=$(jq -r ".workers[$i].base_sha" "$STATE_FILE")
   NO_WT=$(jq -r ".workers[$i].no_worktree" "$STATE_FILE")
   DONE_FILE=$(jq -r ".workers[$i].done_file" "$STATE_FILE")
+  RES_FILE=$(jq -r ".workers[$i].result_file" "$STATE_FILE")
   ERR_FILE=$(jq -r ".workers[$i].err_file" "$STATE_FILE")
 
   CUR_SHA=$(git -C "$WT" rev-parse --short HEAD 2>/dev/null || echo "N/A")
   echo ""
-  echo "[$SLUG] status=$STATUS | model=$MODEL | failover=$FCOUNT | HEAD=$CUR_SHA"
+  echo "[$SLUG] status=$STATUS | tab=$TAB_ID | pane=$PANE_ID | model=$MODEL | failover=$FCOUNT | HEAD=$CUR_SHA"
   if [[ "$NO_WT" != "true" ]]; then
     STAT_OUT=$(git -C "$WT" diff --stat "${BASE_SHA}..HEAD" 2>/dev/null | tail -n 12 || true)
     [[ -n "$STAT_OUT" ]] && echo "$STAT_OUT"
   fi
   if [[ -s "$DONE_FILE" ]]; then
     echo "done.json: $(jq -c '.' "$DONE_FILE" 2>/dev/null | head -c 500 || head -c 500 "$DONE_FILE")"
+  elif [[ "$MODE" == "plan" && -s "$RES_FILE" ]]; then
+    echo "plan_report_file: $RES_FILE"
   elif [[ "$STATUS" != "done" && -s "$ERR_FILE" ]]; then
-    echo "err_tail: $(tail -n 5 "$ERR_FILE" | tr '\n' ' ' | head -c 400)"
+    echo "err_tail: $(tail -n 6 "$ERR_FILE" | tr '\n' ' ' | head -c 400)"
   fi
 done

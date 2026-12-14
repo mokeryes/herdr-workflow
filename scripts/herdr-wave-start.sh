@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# herdr-wave-start.sh — Batch Worktree + Herdr Tab + agy Worker launcher (Herdr Workflow v2.2)
+# herdr-wave-start.sh — Batch Worktree + Explicit Herdr agy Tab launcher (Herdr Workflow v2.3)
 # Usage:
 #   herdr-wave-start.sh --manifest <wave_manifest.json> --state <wave_state.json>
 #
@@ -16,8 +16,8 @@
 #       "model": "Gemini 4 Neon (Medium)",        # optional; derived from tier if omitted
 #       "effort": "medium",                       # optional: low|medium|high
 #       "mode": "auto",                           # optional: auto|plan|accept-edits
-#       "timeout": "15m",                         # optional: print-timeout (6m/15m/25m/10m)
-#       "launch_mode": "headless",                # headless (-p, default) | interactive (-i)
+#       "timeout": "15m",                         # optional: per-worker timeout (6m/15m/25m/10m)
+#       "launch_mode": "interactive",             # interactive (-i explicit agy TUI Tab, default) | headless (-p)
 #       "no_worktree": false                      # true for read-only L4 reviews on repo directly
 #     }
 #   ]
@@ -26,6 +26,7 @@ set -euo pipefail
 
 MANIFEST=""
 STATE_OUT=""
+SETTINGS_JSON="$HOME/.gemini/antigravity-cli/settings.json"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,6 +50,54 @@ if [[ "${HERDR_ENV:-}" != "1" || -z "${HERDR_WORKSPACE_ID:-}" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+parse_duration_sec() {
+  local raw="${1:-15m}"
+  if [[ "$raw" =~ ^([0-9]+)h$ ]]; then
+    echo $(( BASH_REMATCH[1] * 3600 ))
+  elif [[ "$raw" =~ ^([0-9]+)m$ ]]; then
+    echo $(( BASH_REMATCH[1] * 60 ))
+  elif [[ "$raw" =~ ^([0-9]+)s?$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo 900
+  fi
+}
+
+pretrust_worktree_path() {
+  local wt_path="$1"
+  [[ -z "$wt_path" || ! -f "$SETTINGS_JSON" ]] && return 0
+  python3 - "$SETTINGS_JSON" "$wt_path" << 'PY'
+import json, os, sys, tempfile
+
+path, wt = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+
+tw = data.get("trustedWorkspaces")
+if not isinstance(tw, list):
+    tw = []
+if wt in tw:
+    sys.exit(0)
+
+tw.append(wt)
+data["trustedWorkspaces"] = tw
+d = os.path.dirname(path)
+fd, tmp = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(data, out, ensure_ascii=False, indent=2)
+        out.write("\n")
+    os.replace(tmp, path)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PY
+}
 
 # 1. Pre-flight quota check (3p gate)
 QUOTA_JSON=$("$SCRIPT_DIR/herdr-quota-check.sh" 2>/dev/null || echo '{"3p_zone":"red"}')
@@ -109,7 +158,7 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   SLUG=$(jq -r '.slug' <<< "$TASK")
   BRIEF=$(jq -r '.brief' <<< "$TASK")
   TIER=$(jq -r '.tier // "L2"' <<< "$TASK")
-  LAUNCH_MODE=$(jq -r '.launch_mode // "headless"' <<< "$TASK")
+  LAUNCH_MODE=$(jq -r '.launch_mode // "interactive"' <<< "$TASK")
   NO_WT=$(jq -r '.no_worktree // false' <<< "$TASK")
 
   # Defaults by tier
@@ -125,6 +174,7 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   EFFORT=$(jq -r --arg d "$DEF_EFFORT" '.effort // $d' <<< "$TASK")
   MODE=$(jq -r --arg d "$DEF_MODE" '.mode // $d' <<< "$TASK")
   TIMEOUT=$(jq -r --arg d "$DEF_TIMEOUT" '.timeout // $d' <<< "$TASK")
+  TIMEOUT_SEC=$(parse_duration_sec "$TIMEOUT")
 
   if [[ ! -f "$BRIEF" ]]; then
     echo "ERROR: Brief file missing for task $SLUG: $BRIEF" >&2
@@ -147,6 +197,9 @@ for (( i=0; i<TASK_COUNT; i++ )); do
       exit 1
     fi
     git -C "$REPO" worktree add -b "$BRANCH" "$WT_PATH" "$BASE_BRANCH" >/dev/null
+    # Pre-register in trustedWorkspaces so explicit agy TUI skips the startup Trust modal
+    # (automatically scrubbed by herdr-wave-reap.sh when the worktree is reaped)
+    pretrust_worktree_path "$WT_PATH"
   fi
 
   TAB_JSON=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$WT_PATH" --label "$SLUG" --no-focus)
@@ -161,23 +214,46 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   rm -f "$DONE_FILE" "$RESULT_FILE" "$ERR_FILE" "$EXIT_FILE"
 
   AGENT_NAME=""
+  EFFORT_ARGS=()
+  if [[ -n "$EFFORT" && "$EFFORT" != "none" ]] && ! grep -qiE '\((low|medium|high|xhigh|max)\)$|-(low|medium|high|xhigh|max)$' <<< "$MODEL"; then
+    EFFORT_ARGS=(--effort "$EFFORT")
+  fi
+
+  STARTED_EPOCH="$(date +%s)"
+
   if [[ "$LAUNCH_MODE" == "interactive" ]]; then
-    AGENT_NAME="w-${SLUG//[^a-zA-Z0-9_-]/-}"
-    AGENT_NAME="${AGENT_NAME:0:32}"
-    # Short 8s timeout prevents serial deadlock on Trust prompt while keeping agent handle registered
-    herdr agent start "$AGENT_NAME" --kind agy --pane "$PANE_ID" --timeout 8000 -- \
-      --model "$MODEL" --mode "$MODE" --effort "$EFFORT" \
-      -i "请立即读取 ${BRIEF} 并严格按其中要求完成任务；完成后在最后一步将结果写入 ${DONE_FILE}。" >/dev/null || true
-    CREATED_INTERACTIVE+=("$AGENT_NAME|$WT_PATH")
+    CLEAN_SLUG=$(tr '[:upper:]' '[:lower:]' <<< "$SLUG" | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
+    [[ -z "$CLEAN_SLUG" ]] && CLEAN_SLUG="task-$i"
+    AGENT_NAME="w-${CLEAN_SLUG}"
+    AGENT_NAME="${AGENT_NAME:0:26}"
+    if herdr agent get "$AGENT_NAME" >/dev/null 2>&1; then
+      PANE_SUFFIX=$(tr '[:upper:]' '[:lower:]' <<< "${PANE_ID##*:}" | sed -E 's/[^a-z0-9_-]+//g')
+      AGENT_NAME="${AGENT_NAME}-${PANE_SUFFIX:0:4}"
+    fi
+
+    if [[ "$MODE" == "plan" ]]; then
+      INIT_PROMPT="请立即读取 ${BRIEF} 并严格按其中全部要求完成只读分析/评审（当前为只读 --mode plan，请勿修改或写入任何文件）。完成后直接在对话中输出完整结构化 Markdown 报告，并在报告末尾单独一行输出字面标记：[HERDR_PLAN_DONE]"
+    else
+      INIT_PROMPT="请立即读取 ${BRIEF} 并严格按其中全部要求完成任务；所有开发、自测与 git commit 完成且工作区干净后，最后一步务必将结构化完工信标写入 ${DONE_FILE}。"
+    fi
+
+    # 10s startup timeout prevents serial deadlock if an unexpected modal appears while registering live Herdr agent handle
+    herdr agent start "$AGENT_NAME" --kind agy --pane "$PANE_ID" --timeout 10000 -- \
+      --model "$MODEL" --mode "$MODE" "${EFFORT_ARGS[@]}" \
+      -i "$INIT_PROMPT" >/dev/null || true
+    CREATED_INTERACTIVE+=("$AGENT_NAME|$PANE_ID")
   else
-    # Headless -p mode: deterministic exit code, zero TUI polling ambiguity
+    # Optional headless -p override
+    EFFORT_CLI=""
+    if (( ${#EFFORT_ARGS[@]} > 0 )); then
+      EFFORT_CLI=" --effort $(printf '%q' "$EFFORT")"
+    fi
     cat > "$RUN_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
 cd $(printf '%q' "$WT_PATH")
 agy --model $(printf '%q' "$MODEL") \
-    --mode $(printf '%q' "$MODE") \
-    --effort $(printf '%q' "$EFFORT") \
+    --mode $(printf '%q' "$MODE")${EFFORT_CLI} \
     --print-timeout $(printf '%q' "$TIMEOUT") \
     -p $(printf '%q' "请立即读取 ${BRIEF} 并严格按其中全部要求完成任务。最后一步将结构化总结写入 ${DONE_FILE}（若为只读 --mode plan 则直接输出完整 Markdown 报告到 stdout）。") \
     --output-format json > $(printf '%q' "$RESULT_FILE") 2> $(printf '%q' "$ERR_FILE")
@@ -196,6 +272,8 @@ EOF
     --arg effort "$EFFORT" \
     --arg mode "$MODE" \
     --arg timeout "$TIMEOUT" \
+    --argjson timeout_sec "$TIMEOUT_SEC" \
+    --argjson started_epoch "$STARTED_EPOCH" \
     --arg bucket "$BUCKET" \
     --arg launch_mode "$LAUNCH_MODE" \
     --arg branch "$BRANCH" \
@@ -212,24 +290,26 @@ EOF
     --arg exit_file "$EXIT_FILE" \
     '{
       slug: $slug, tier: $tier, model: $model, effort: $effort, mode: $mode,
-      timeout: $timeout, bucket: $bucket, launch_mode: $launch_mode,
+      timeout: $timeout, timeout_sec: $timeout_sec, started_epoch: $started_epoch,
+      bucket: $bucket, launch_mode: $launch_mode,
       branch: $branch, worktree: $worktree, no_worktree: $no_worktree,
       base_sha: $base_sha, tab_id: $tab_id, pane_id: $pane_id,
       agent_name: $agent_name, brief: $brief, done_file: $done_file,
       result_file: $result_file, err_file: $err_file, exit_file: $exit_file,
-      status: "running", failover_count: 0, idle_strikes: 0
+      status: "running", failover_count: 0, idle_strikes: 0, last_vis_hash: ""
     }')
   WORKERS_JSON=$(jq -c --argjson e "$ENTRY" '. + [$e]' <<< "$WORKERS_JSON")
 done
 
-# Safe Trust-prompt unlock ONLY for newly created interactive worktrees with EXACT literal match
+# Fallback literal Trust-prompt unlock in case settings.json was absent or no_worktree repo wasn't trusted
 if [[ ${#CREATED_INTERACTIVE[@]} -gt 0 ]]; then
-  sleep 3
+  sleep 2
   for item in "${CREATED_INTERACTIVE[@]}"; do
     ANAME="${item%%|*}"
-    VIS=$(herdr agent read "$ANAME" --source visible --lines 15 2>/dev/null || true)
+    PID="${item#*|}"
+    VIS=$(herdr agent read "$ANAME" --source visible --lines 15 2>/dev/null || herdr pane read "$PID" --source visible --lines 15 2>/dev/null || true)
     if grep -Fq "Do you trust the contents of this project?" <<< "$VIS"; then
-      herdr agent send-keys "$ANAME" enter >/dev/null || true
+      herdr agent send-keys "$ANAME" enter >/dev/null 2>&1 || true
     fi
   done
 fi
@@ -248,4 +328,4 @@ jq -n \
     started_at: $started_at, workers: $workers
   }' > "$STATE_OUT"
 
-jq -c '{state_file: $sf, p3_zone: .p3_zone_at_start, started: [.workers[] | {slug, tier, model, launch_mode, tab_id, pane_id}]}' --arg sf "$STATE_OUT" "$STATE_OUT"
+jq -c '{state_file: $sf, p3_zone: .p3_zone_at_start, started: [.workers[] | {slug, tier, model, launch_mode, agent_name, tab_id, pane_id}]}' --arg sf "$STATE_OUT" "$STATE_OUT"
