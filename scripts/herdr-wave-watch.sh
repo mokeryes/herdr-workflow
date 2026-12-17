@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# herdr-wave-watch.sh — Zero-token wave watcher for explicit Herdr agy Tabs + 3p->Gemini failover (v2.3)
+# herdr-wave-watch.sh — Zero-token wave watcher + 3p->Gemini failover + Mission sync (Herdr Workflow v3.0)
 # Usage:
 #   herdr-wave-watch.sh --state <wave_state.json> [--poll 5] [--max-wait 2400] [--stall-strikes 6] [--no-auto-failover]
 #
-# Run this as a SINGLE background command (`WaitMsBeforeAsync: 500`) after `herdr-wave-start.sh`,
-# then end the Main Session turn so the system wakes Main Session ONCE with a compact summary.
-# Reading pane/agent state via `herdr agent get/read` does NOT steal focus or disturb the user
-# switching across Herdr Tabs.
+# Run as a SINGLE background command (`WaitMsBeforeAsync: 500`) inside Mission Lead after `herdr-wave-start.sh`,
+# then end the Lead turn so the system wakes ONLY the Mission Lead (never main-session!).
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./herdr-lib.sh
+source "$SCRIPT_DIR/herdr-lib.sh"
 
 STATE_FILE=""
 POLL_SEC=5
@@ -23,7 +25,7 @@ while [[ $# -gt 0 ]]; do
     --stall-strikes)    STALL_STRIKES="$2"; shift 2 ;;
     --no-auto-failover) AUTO_FAILOVER=0; shift 1 ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,8p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -35,15 +37,37 @@ if [[ -z "$STATE_FILE" || ! -f "$STATE_FILE" ]]; then
   exit 2
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QUOTA_REGEX='(429|RESOURCE_EXHAUSTED|quota[ _-]?(exceeded|exhausted)|rate[ _-]?limit|usage limit|limit reached)'
+MISSION_ID=$(jq -r '.mission_id // empty' "$STATE_FILE")
+PRIMARY_REPO=$(jq -r '.primary_repo // .repo' "$STATE_FILE")
+
+sync_mission_workers() {
+  local extra_status="${1:-}" extra_summary="${2:-}"
+  [[ -z "$MISSION_ID" ]] && return 0
+  local wjson
+  wjson=$(jq -c '[.workers[] | {slug, status, tier, model, tab_id, tab_label}]' "$STATE_FILE" 2>/dev/null || echo '[]')
+  local args=(--mission "$MISSION_ID" --repo "$PRIMARY_REPO" --workers-json "$wjson")
+  [[ -n "$extra_status" ]] && args+=(--status "$extra_status")
+  [[ -n "$extra_summary" ]] && args+=(--summary "$extra_summary")
+  "$SCRIPT_DIR/herdr-mission-update.sh" "${args[@]}" >/dev/null 2>&1 || true
+}
+
+release_worker_slot() {
+  local idx="$1"
+  local qslot
+  qslot=$(jq -r ".workers[$idx].quota_slot_id // empty" "$STATE_FILE" 2>/dev/null || true)
+  if [[ -n "$qslot" ]]; then
+    herdr_quota_slot_release "$qslot" >/dev/null 2>&1 || true
+    local tmp="${STATE_FILE}.tmp"
+    jq --argjson idx "$idx" '.workers[$idx].quota_slot_id = ""' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+  fi
+}
 
 is_3p_exhausted() {
   local err_file="$1" res_file="$2" vis_text="${3:-}"
   if [[ -f "$err_file" ]] && grep -Eqi "$QUOTA_REGEX" "$err_file"; then return 0; fi
   if [[ -f "$res_file" ]] && grep -Eqi "$QUOTA_REGEX" "$res_file"; then return 0; fi
   if [[ -n "$vis_text" ]] && grep -Eqi "$QUOTA_REGEX" <<< "$vis_text"; then return 0; fi
-  # Secondary verification via agy usage --json
   local q
   q=$("$SCRIPT_DIR/herdr-quota-check.sh" 2>/dev/null || echo '{}')
   Q_JSON="$q" python3 - << 'PY'
@@ -71,7 +95,9 @@ trigger_3p_failover() {
   no_wt=$(jq -r ".workers[$idx].no_worktree" "$STATE_FILE")
   scratch=$(jq -r ".scratch_dir" "$STATE_FILE")
 
-  # Stop stuck interactive 3p agent cleanly while keeping the user's Herdr Tab & Pane intact
+  # Free global 3p slot immediately!
+  release_worker_slot "$idx"
+
   if [[ "$launch_mode" == "interactive" ]]; then
     for _attempt in 1 2; do
       if ! herdr agent get "$pane_id" >/dev/null 2>&1; then
@@ -116,13 +142,12 @@ EOF
     local relay_name="$agent_name"
     if [[ -z "$relay_name" ]]; then
       local clean_slug
-      clean_slug=$(tr '[:upper:]' '[:lower:]' <<< "$slug" | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
+      clean_slug=$(herdr_slugify "$slug")
       relay_name="w-${clean_slug:0:24}-r"
     fi
     if herdr agent get "$relay_name" >/dev/null 2>&1; then
       relay_name="${relay_name:0:27}-r1"
     fi
-    # Relaunch explicit interactive agy TUI inside the SAME Herdr Tab so the user can continue watching
     herdr agent start "$relay_name" --kind agy --pane "$pane_id" --timeout 10000 -- \
       --model "Gemini 4 Neon (High)" --mode auto \
       -i "请立即读取并执行 ${relay_prompt}；完成后将完工信标写入 ${done_file}。" >/dev/null 2>&1 || true
@@ -166,6 +191,7 @@ EOF
        | .workers[$idx].failover_wip_sha = $wip' \
       "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
   fi
+  sync_mission_workers "running" "Worker ${slug} 触发 3p 配额无损切 Gemini 接力中"
 }
 
 DEADLINE=$(( $(date +%s) + MAX_WAIT ))
@@ -176,6 +202,7 @@ while true; do
   COUNT=$(jq '.workers | length' "$STATE_FILE")
   ACTIVE=0
   IMMEDIATE_WAKE=0
+  STATE_CHANGED=0
 
   for (( i=0; i<COUNT; i++ )); do
     STATUS=$(jq -r ".workers[$i].status" "$STATE_FILE")
@@ -240,7 +267,6 @@ while true; do
         fi
       fi
     else
-      # Explicit interactive agy TUI Tab monitoring (non-focus-stealing)
       AG_INFO=$(herdr agent get "$PANE_ID" 2>/dev/null || { [[ -n "$ANAME" ]] && herdr agent get "$ANAME" 2>/dev/null; } || echo '{}')
       RAW_STATE=$(jq -r '.result.agent.agent_status // empty' <<< "$AG_INFO")
       HAS_LIVE_AGENT=0
@@ -256,7 +282,6 @@ while true; do
         VIS=$(herdr pane read "$PANE_ID" --source recent-unwrapped --lines 40 2>/dev/null || true)
       fi
 
-      # Auto-unlock Trust dialog if a non-worktree path triggered it
       if [[ "$HAS_LIVE_AGENT" -eq 1 ]] && grep -Fq "Do you trust the contents of this project?" <<< "$VIS"; then
         herdr agent send-keys "$PANE_ID" enter >/dev/null 2>&1 || true
         continue
@@ -282,7 +307,6 @@ while true; do
           NEW_STATUS="done_no_commit"
         fi
       elif [[ "$HAS_LIVE_AGENT" -eq 0 && "$ELAPSED" -ge 20 ]]; then
-        # agy process exited back to shell inside the Tab
         if [[ "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
            is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
           trigger_3p_failover "$i"
@@ -342,15 +366,12 @@ while true; do
         jq --argjson idx "$i" --argjson s "$STRIKES" --arg h "$VIS_HASH" \
           '.workers[$idx].idle_strikes = $s | .workers[$idx].last_vis_hash = $h' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
 
-        # Fast 3p quota failover after 2 settled polls (~10s)
         if [[ "$STRIKES" -ge 2 && "$BUCKET" == "3p" && "$FCOUNT" -eq 0 && "$AUTO_FAILOVER" -eq 1 && "$MODE" != "plan" ]] && \
            is_3p_exhausted "$ERR_FILE" "$RES_FILE" "$VIS"; then
           trigger_3p_failover "$i"
           continue
         fi
 
-        # Declare stalled only after STALL_STRIKES consecutive identical idle snapshots (~30s default),
-        # preventing false alarms while background build/test tasks run inside agy TUI
         if [[ "$STRIKES" -ge "$STALL_STRIKES" ]]; then
           herdr pane read "$PANE_ID" --source recent-unwrapped --lines 50 > "$ERR_FILE" 2>/dev/null || true
           NEW_STATUS="stalled"
@@ -367,9 +388,15 @@ while true; do
     if [[ -n "$NEW_STATUS" ]]; then
       tmp="${STATE_FILE}.tmp"
       jq --argjson idx "$i" --arg st "$NEW_STATUS" '.workers[$idx].status = $st' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+      release_worker_slot "$i"
       ACTIVE=$((ACTIVE - 1))
+      STATE_CHANGED=1
     fi
   done
+
+  if [[ "$STATE_CHANGED" -eq 1 ]]; then
+    sync_mission_workers
+  fi
 
   if [[ "$ACTIVE" -eq 0 ]]; then
     WAKE_REASON="all_finished"
@@ -386,7 +413,12 @@ while true; do
   sleep "$POLL_SEC"
 done
 
-# Print compact single-wakeup summary for Main Session
+if [[ "$WAKE_REASON" == "all_finished" ]]; then
+  sync_mission_workers "running" "当前 Wave 全部 Worker 完工，Lead 正在验收与合入 _mission"
+elif [[ "$WAKE_REASON" == "attention_required" ]]; then
+  sync_mission_workers "running" "当前 Wave 存在需 Lead 处理的 Worker 异常，Lead 正在介入"
+fi
+
 echo "=== HERDR WAVE WATCH SUMMARY (reason: ${WAKE_REASON}) ==="
 COUNT=$(jq '.workers | length' "$STATE_FILE")
 for (( i=0; i<COUNT; i++ )); do

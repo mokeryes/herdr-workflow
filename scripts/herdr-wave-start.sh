@@ -1,39 +1,45 @@
 #!/usr/bin/env bash
-# herdr-wave-start.sh — Batch Worktree + Explicit Herdr agy Tab launcher (Herdr Workflow v2.3)
+# herdr-wave-start.sh — Concurrency-safe Batch Worktree + Explicit Herdr agy Tab launcher (Herdr Workflow v3.0)
 # Usage:
-#   herdr-wave-start.sh --manifest <wave_manifest.json> --state <wave_state.json>
+#   herdr-wave-start.sh --manifest <wave_manifest.json> --state <wave_state.json> [--allow-dirty]
 #
 # Manifest JSON schema:
 # {
-#   "repo": "/abs/path/to/repo",
-#   "base_branch": "main",
+#   "repo": "/abs/path/to/_mission_or_repo",
+#   "base_branch": "mission/a1b2-auth",
+#   "mission_id": "m-a1b2-auth",               # optional; defaults to $HERDR_MISSION_ID
 #   "scratch_dir": "/abs/path/to/scratch/wave1",
 #   "tasks": [
 #     {
-#       "slug": "auth-refactor",
-#       "brief": "/abs/path/to/scratch/wave1/auth-refactor.brief.md",
-#       "tier": "L2",                             # L1|L2|L3|L4 (used for defaults)
-#       "model": "Gemini 4 Neon (Medium)",        # optional; derived from tier if omitted
-#       "effort": "medium",                       # optional: low|medium|high
-#       "mode": "auto",                           # optional: auto|plan|accept-edits
-#       "timeout": "15m",                         # optional: per-worker timeout (6m/15m/25m/10m)
-#       "launch_mode": "interactive",             # interactive (-i explicit agy TUI Tab, default) | headless (-p)
-#       "no_worktree": false                      # true for read-only L4 reviews on repo directly
+#       "slug": "auth-api",
+#       "brief": "/abs/path/to/auth-api.brief.md",
+#       "tier": "L2",                          # L1|L2|L3|L4
+#       "model": "Gemini 4 Neon (Medium)",     # optional
+#       "effort": "medium",                    # optional
+#       "mode": "auto",                        # auto|plan|accept-edits
+#       "timeout": "15m",                      # optional
+#       "launch_mode": "interactive",          # interactive (default) | headless
+#       "no_worktree": false                   # true -> lightweight detached-HEAD read-only snapshot worktree
 #     }
 #   ]
 # }
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./herdr-lib.sh
+source "$SCRIPT_DIR/herdr-lib.sh"
+
 MANIFEST=""
 STATE_OUT=""
-SETTINGS_JSON="$HOME/.gemini/antigravity-cli/settings.json"
+ALLOW_DIRTY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --manifest) MANIFEST="$2"; shift 2 ;;
-    --state)    STATE_OUT="$2"; shift 2 ;;
+    --manifest)    MANIFEST="$2"; shift 2 ;;
+    --state)       STATE_OUT="$2"; shift 2 ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift 1 ;;
     -h|--help)
-      sed -n '2,24p' "$0"
+      sed -n '2,25p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -49,8 +55,6 @@ if [[ "${HERDR_ENV:-}" != "1" || -z "${HERDR_WORKSPACE_ID:-}" ]]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
 parse_duration_sec() {
   local raw="${1:-15m}"
   if [[ "$raw" =~ ^([0-9]+)h$ ]]; then
@@ -64,62 +68,59 @@ parse_duration_sec() {
   fi
 }
 
-pretrust_worktree_path() {
-  local wt_path="$1"
-  [[ -z "$wt_path" || ! -f "$SETTINGS_JSON" ]] && return 0
-  python3 - "$SETTINGS_JSON" "$wt_path" << 'PY'
-import json, os, sys, tempfile
-
-path, wt = sys.argv[1], sys.argv[2]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    sys.exit(0)
-
-tw = data.get("trustedWorkspaces")
-if not isinstance(tw, list):
-    tw = []
-if wt in tw:
-    sys.exit(0)
-
-tw.append(wt)
-data["trustedWorkspaces"] = tw
-d = os.path.dirname(path)
-fd, tmp = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=d)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        json.dump(data, out, ensure_ascii=False, indent=2)
-        out.write("\n")
-    os.replace(tmp, path)
-except Exception:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    raise
-PY
-}
-
-# 1. Pre-flight quota check (3p gate)
+# 1. Pre-flight quota check (3p gate + global slots)
 QUOTA_JSON=$("$SCRIPT_DIR/herdr-quota-check.sh" 2>/dev/null || echo '{"3p_zone":"red"}')
 P3_ZONE=$(jq -r '.["3p_zone"] // "red"' <<< "$QUOTA_JSON")
 
 REPO=$(jq -r '.repo' "$MANIFEST")
-BASE_BRANCH=$(jq -r '.base_branch // "main"' "$MANIFEST")
+BASE_BRANCH=$(jq -r '.base_branch // empty' "$MANIFEST")
 SCRATCH_DIR=$(jq -r '.scratch_dir' "$MANIFEST")
-mkdir -p "$SCRATCH_DIR"
+MANIFEST_MID=$(jq -r '.mission_id // empty' "$MANIFEST")
+MISSION_ID="${MANIFEST_MID:-${HERDR_MISSION_ID:-}}"
 
-if [[ -z "$STATE_OUT" ]]; then
-  STATE_OUT="$SCRATCH_DIR/wave_state.json"
+mkdir -p "$SCRATCH_DIR"
+[[ -z "$STATE_OUT" ]] && STATE_OUT="$SCRATCH_DIR/wave_state.json"
+
+PRIMARY_REPO=$(herdr_primary_repo "$REPO")
+SDIR=$(herdr_state_dir "$PRIMARY_REPO")
+WORKTREES_ROOT=$(herdr_repo_worktrees_root "$PRIMARY_REPO")
+META_LOCK="$SDIR/locks/git-meta.lock"
+
+# Resolve mission slug & namespace
+MISSION_SLUG=""
+if [[ -n "$MISSION_ID" ]]; then
+  MFILE=$(herdr_find_mission_file "$SDIR" "$MISSION_ID" || true)
+  if [[ -n "$MFILE" && -f "$MFILE" ]]; then
+    MISSION_SLUG=$(jq -r '.slug // empty' "$MFILE")
+    if [[ -z "$BASE_BRANCH" ]]; then
+      BASE_BRANCH=$(jq -r '.branch // empty' "$MFILE")
+    fi
+  fi
 fi
 
-REPO_NAME="$(basename "$REPO")"
-REPO_PARENT="$(dirname "$REPO")"
-WORKTREES_ROOT="$REPO_PARENT/.worktrees/$REPO_NAME"
-mkdir -p "$WORKTREES_ROOT"
+if [[ -z "$BASE_BRANCH" ]]; then
+  BASE_BRANCH=$(git -C "$REPO" branch --show-current 2>/dev/null || echo "main")
+fi
+
+# Baseline hygiene check: verify target repo/worktree is clean when launching coding tasks
+HAS_CODING=$(jq '[.tasks[] | ((.mode // (if .tier == "L4" then "plan" else "auto" end)) != "plan")] | any' "$MANIFEST")
+if [[ "$HAS_CODING" == "true" && "$ALLOW_DIRTY" -eq 0 ]]; then
+  if [[ -n "$(git -C "$REPO" status --porcelain 2>/dev/null || true)" ]]; then
+    echo "ERROR: Base repo/worktree has uncommitted changes ($REPO). Commit changes first or pass --allow-dirty." >&2
+    exit 1
+  fi
+fi
+
+RUN_SHORT=$(herdr_short_id)
+if [[ -n "$MISSION_SLUG" ]]; then
+  RUN_NS="${MISSION_SLUG}-${RUN_SHORT}"
+else
+  RUN_NS="w-${RUN_SHORT}"
+fi
 
 BASE_SHA=$(git -C "$REPO" rev-parse "$BASE_BRANCH")
 
-# Validate 3p concurrency rules before mutating anything
+# Validate 3p zone rules (hard errors on red/yellow violations or >1 coding in manifest)
 python3 - "$MANIFEST" "$P3_ZONE" << 'PY'
 import json, sys
 
@@ -130,8 +131,7 @@ p3_readonly = 0
 for t in m.get("tasks", []):
     model = (t.get("model") or "").lower()
     mode = (t.get("mode") or ("plan" if t.get("tier") == "L4" else "auto")).lower()
-    is_3p = ("claude" in model)
-    if not is_3p:
+    if "claude" not in model:
         continue
     if mode == "plan":
         p3_readonly += 1
@@ -139,7 +139,7 @@ for t in m.get("tasks", []):
         p3_coding += 1
 
 if zone == "red" and (p3_coding > 0 or p3_readonly > 0):
-    print(f"ERROR: 3p quota zone is RED; refusing to launch {p3_coding} coding + {p3_readonly} readonly 3p tasks. Switch to Gemini bucket.", file=sys.stderr)
+    print(f"ERROR: 3p quota zone is RED; refusing {p3_coding} coding + {p3_readonly} readonly 3p tasks. Switch to Gemini bucket.", file=sys.stderr)
     sys.exit(1)
 if zone == "yellow" and p3_coding > 0:
     print(f"ERROR: 3p quota zone is YELLOW; 3p coding tasks are forbidden (found {p3_coding}). Switch coding workers to Gemini Neon.", file=sys.stderr)
@@ -149,19 +149,52 @@ if zone == "green" and p3_coding > 1:
     sys.exit(1)
 PY
 
+# Transactional rollback tracking
+RB_TABS=()
+RB_WTS=()
+RB_BRANCHES=()
+RB_SLOTS=()
+COMMITTED=0
+
+rollback_wave_start() {
+  local ec=$?
+  if [[ "$COMMITTED" -eq 0 && "$ec" -ne 0 ]]; then
+    local x
+    for x in "${RB_TABS[@]:-}"; do
+      [[ -n "$x" ]] && herdr tab close "$x" >/dev/null 2>&1 || true
+    done
+    for x in "${RB_WTS[@]:-}"; do
+      if [[ -n "$x" && -d "$x" ]]; then
+        git -C "$PRIMARY_REPO" worktree remove --force "$x" >/dev/null 2>&1 || rm -rf "$x"
+      fi
+    done
+    rmdir "$WORKTREES_ROOT/$RUN_NS" 2>/dev/null || true
+    for x in "${RB_BRANCHES[@]:-}"; do
+      [[ -n "$x" ]] && git -C "$PRIMARY_REPO" branch -D "$x" >/dev/null 2>&1 || true
+    done
+    for x in "${RB_SLOTS[@]:-}"; do
+      [[ -n "$x" ]] && herdr_quota_slot_release "$x" >/dev/null 2>&1 || true
+    done
+  fi
+  herdr_release_all_locks
+  return "$ec"
+}
+trap rollback_wave_start EXIT
+
 WORKERS_JSON="[]"
 TASK_COUNT=$(jq '.tasks | length' "$MANIFEST")
 CREATED_INTERACTIVE=()
 
 for (( i=0; i<TASK_COUNT; i++ )); do
   TASK=$(jq -c ".tasks[$i]" "$MANIFEST")
-  SLUG=$(jq -r '.slug' <<< "$TASK")
+  RAW_SLUG=$(jq -r '.slug' <<< "$TASK")
+  SLUG=$(herdr_slugify "$RAW_SLUG")
+  [[ -z "$SLUG" ]] && SLUG="task-$i"
   BRIEF=$(jq -r '.brief' <<< "$TASK")
   TIER=$(jq -r '.tier // "L2"' <<< "$TASK")
   LAUNCH_MODE=$(jq -r '.launch_mode // "interactive"' <<< "$TASK")
   NO_WT=$(jq -r '.no_worktree // false' <<< "$TASK")
 
-  # Defaults by tier
   case "$TIER" in
     L1) DEF_MODEL="Gemini 4 Hydrogen (Medium)"; DEF_EFFORT="low";    DEF_MODE="auto"; DEF_TIMEOUT="6m"  ;;
     L2) DEF_MODEL="Gemini 4 Neon (Medium)";     DEF_EFFORT="medium"; DEF_MODE="auto"; DEF_TIMEOUT="15m" ;;
@@ -182,29 +215,76 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   fi
 
   BUCKET="gemini"
+  QUOTA_SLOT_ID=""
+  DOWNGRADED_REASON=""
   if grep -qi "claude" <<< "$MODEL"; then
     BUCKET="3p"
   fi
 
+  # Namespaced Worktree & Branch (zero cross-mission collision)
+  WT_PATH="$WORKTREES_ROOT/${RUN_NS}/${SLUG}"
+  DETACHED_SNAPSHOT="false"
   if [[ "$NO_WT" == "true" ]]; then
-    WT_PATH="$REPO"
-    BRANCH="$BASE_BRANCH"
+    # v3.0 fix: detached-HEAD read-only snapshot worktree eliminates torn reads during concurrent merges!
+    DETACHED_SNAPSHOT="true"
+    BRANCH=""
+    herdr_lock_acquire "$META_LOCK" 30 180
+    mkdir -p "$(dirname "$WT_PATH")"
+    if [[ -d "$WT_PATH" ]]; then
+      echo "ERROR: Snapshot worktree path already exists: $WT_PATH" >&2
+      exit 1
+    fi
+    git -C "$PRIMARY_REPO" worktree add --detach "$WT_PATH" "$BASE_SHA" >/dev/null
+    RB_WTS+=("$WT_PATH")
+    herdr_lock_release "$META_LOCK"
   else
-    WT_PATH="$WORKTREES_ROOT/$SLUG"
-    BRANCH="feat/$SLUG"
+    BRANCH="herdr/${RUN_NS}/${SLUG}"
+    herdr_lock_acquire "$META_LOCK" 30 180
+    mkdir -p "$(dirname "$WT_PATH")"
     if [[ -d "$WT_PATH" ]]; then
       echo "ERROR: Worktree path already exists: $WT_PATH" >&2
       exit 1
     fi
-    git -C "$REPO" worktree add -b "$BRANCH" "$WT_PATH" "$BASE_BRANCH" >/dev/null
-    # Pre-register in trustedWorkspaces so explicit agy TUI skips the startup Trust modal
-    # (automatically scrubbed by herdr-wave-reap.sh when the worktree is reaped)
-    pretrust_worktree_path "$WT_PATH"
+    git -C "$PRIMARY_REPO" worktree add -b "$BRANCH" "$WT_PATH" "$BASE_SHA" >/dev/null
+    RB_WTS+=("$WT_PATH")
+    RB_BRANCHES+=("$BRANCH")
+    herdr_lock_release "$META_LOCK"
   fi
 
-  TAB_JSON=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$WT_PATH" --label "$SLUG" --no-focus)
+  herdr_pretrust_worktree "$WT_PATH"
+
+  # Tab label: <mission_slug>/<worker_slug> inside Mission for instant visual grouping
+  if [[ -n "$MISSION_SLUG" ]]; then
+    TAB_LABEL="${MISSION_SLUG}/${SLUG}"
+  else
+    TAB_LABEL="${SLUG}"
+  fi
+
+  TAB_JSON=$(herdr tab create \
+    --workspace "$HERDR_WORKSPACE_ID" \
+    --cwd "$WT_PATH" \
+    --label "$TAB_LABEL" \
+    --env "HERDR_ROLE=wave_worker" \
+    --env "HERDR_MISSION_ID=${MISSION_ID}" \
+    --env "HERDR_REPO=${PRIMARY_REPO}" \
+    --no-focus)
   TAB_ID=$(jq -r '.result.tab.tab_id' <<< "$TAB_JSON")
   PANE_ID=$(jq -r '.result.root_pane.pane_id' <<< "$TAB_JSON")
+  RB_TABS+=("$TAB_ID")
+
+  # Global 3p coding slot enforcement across ALL concurrent Missions!
+  if [[ "$BUCKET" == "3p" && "$MODE" != "plan" ]]; then
+    SLOT_CANDIDATE="${RUN_NS}:${SLUG}"
+    if herdr_quota_slot_try_acquire "$SLOT_CANDIDATE" "$TAB_ID" "${MISSION_ID:-standalone}/${SLUG}" "$(( TIMEOUT_SEC + 300 ))" 1; then
+      QUOTA_SLOT_ID="$SLOT_CANDIDATE"
+      RB_SLOTS+=("$QUOTA_SLOT_ID")
+    else
+      # Another Mission already holds the global 3p coding slot: gracefully fall back to Gemini Neon High!
+      MODEL="Gemini 4 Neon (High)"
+      BUCKET="gemini"
+      DOWNGRADED_REASON="global_3p_slot_busy"
+    fi
+  fi
 
   DONE_FILE="$SCRATCH_DIR/${SLUG}.done.json"
   RESULT_FILE="$SCRATCH_DIR/${SLUG}.result.json"
@@ -222,13 +302,12 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   STARTED_EPOCH="$(date +%s)"
 
   if [[ "$LAUNCH_MODE" == "interactive" ]]; then
-    CLEAN_SLUG=$(tr '[:upper:]' '[:lower:]' <<< "$SLUG" | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
-    [[ -z "$CLEAN_SLUG" ]] && CLEAN_SLUG="task-$i"
-    AGENT_NAME="w-${CLEAN_SLUG}"
-    AGENT_NAME="${AGENT_NAME:0:26}"
+    # Globally unique agent name across projects/missions (<= 32 chars)
+    AGENT_NAME="w-${RUN_SHORT}-${SLUG}"
+    AGENT_NAME="${AGENT_NAME:0:27}"
     if herdr agent get "$AGENT_NAME" >/dev/null 2>&1; then
-      PANE_SUFFIX=$(tr '[:upper:]' '[:lower:]' <<< "${PANE_ID##*:}" | sed -E 's/[^a-z0-9_-]+//g')
-      AGENT_NAME="${AGENT_NAME}-${PANE_SUFFIX:0:4}"
+      PANE_SUFFIX=$(herdr_slugify "${PANE_ID##*:}")
+      AGENT_NAME="${AGENT_NAME:0:23}-${PANE_SUFFIX:0:4}"
     fi
 
     if [[ "$MODE" == "plan" ]]; then
@@ -237,13 +316,11 @@ for (( i=0; i<TASK_COUNT; i++ )); do
       INIT_PROMPT="请立即读取 ${BRIEF} 并严格按其中全部要求完成任务；所有开发、自测与 git commit 完成且工作区干净后，最后一步务必将结构化完工信标写入 ${DONE_FILE}。"
     fi
 
-    # 10s startup timeout prevents serial deadlock if an unexpected modal appears while registering live Herdr agent handle
     herdr agent start "$AGENT_NAME" --kind agy --pane "$PANE_ID" --timeout 10000 -- \
       --model "$MODEL" --mode "$MODE" "${EFFORT_ARGS[@]}" \
       -i "$INIT_PROMPT" >/dev/null || true
     CREATED_INTERACTIVE+=("$AGENT_NAME|$PANE_ID")
   else
-    # Optional headless -p override
     EFFORT_CLI=""
     if (( ${#EFFORT_ARGS[@]} > 0 )); then
       EFFORT_CLI=" --effort $(printf '%q' "$EFFORT")"
@@ -275,12 +352,16 @@ EOF
     --argjson timeout_sec "$TIMEOUT_SEC" \
     --argjson started_epoch "$STARTED_EPOCH" \
     --arg bucket "$BUCKET" \
+    --arg quota_slot "$QUOTA_SLOT_ID" \
+    --arg downgraded "$DOWNGRADED_REASON" \
     --arg launch_mode "$LAUNCH_MODE" \
     --arg branch "$BRANCH" \
     --arg worktree "$WT_PATH" \
     --argjson no_worktree "$NO_WT" \
+    --argjson detached_snapshot "$DETACHED_SNAPSHOT" \
     --arg base_sha "$BASE_SHA" \
     --arg tab_id "$TAB_ID" \
+    --arg tab_label "$TAB_LABEL" \
     --arg pane_id "$PANE_ID" \
     --arg agent_name "$AGENT_NAME" \
     --arg brief "$BRIEF" \
@@ -291,9 +372,10 @@ EOF
     '{
       slug: $slug, tier: $tier, model: $model, effort: $effort, mode: $mode,
       timeout: $timeout, timeout_sec: $timeout_sec, started_epoch: $started_epoch,
-      bucket: $bucket, launch_mode: $launch_mode,
-      branch: $branch, worktree: $worktree, no_worktree: $no_worktree,
-      base_sha: $base_sha, tab_id: $tab_id, pane_id: $pane_id,
+      bucket: $bucket, quota_slot_id: $quota_slot, downgraded_reason: $downgraded,
+      launch_mode: $launch_mode,
+      branch: $branch, worktree: $worktree, no_worktree: $no_worktree, detached_snapshot: $detached_snapshot,
+      base_sha: $base_sha, tab_id: $tab_id, tab_label: $tab_label, pane_id: $pane_id,
       agent_name: $agent_name, brief: $brief, done_file: $done_file,
       result_file: $result_file, err_file: $err_file, exit_file: $exit_file,
       status: "running", failover_count: 0, idle_strikes: 0, last_vis_hash: ""
@@ -301,9 +383,8 @@ EOF
   WORKERS_JSON=$(jq -c --argjson e "$ENTRY" '. + [$e]' <<< "$WORKERS_JSON")
 done
 
-# Fallback literal Trust-prompt unlock in case settings.json was absent or no_worktree repo wasn't trusted
 if [[ ${#CREATED_INTERACTIVE[@]} -gt 0 ]]; then
-  sleep 2
+  sleep 1
   for item in "${CREATED_INTERACTIVE[@]}"; do
     ANAME="${item%%|*}"
     PID="${item#*|}"
@@ -314,18 +395,36 @@ if [[ ${#CREATED_INTERACTIVE[@]} -gt 0 ]]; then
   done
 fi
 
-jq -n \
+STATE_PAYLOAD=$(jq -n \
   --arg repo "$REPO" \
+  --arg primary_repo "$PRIMARY_REPO" \
+  --arg mission_id "$MISSION_ID" \
+  --arg mission_slug "$MISSION_SLUG" \
+  --arg run_ns "$RUN_NS" \
   --arg base_branch "$BASE_BRANCH" \
   --arg base_sha "$BASE_SHA" \
   --arg scratch_dir "$SCRATCH_DIR" \
   --arg p3_zone "$P3_ZONE" \
-  --arg started_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg started_at "$(herdr_now_iso)" \
   --argjson workers "$WORKERS_JSON" \
   '{
-    repo: $repo, base_branch: $base_branch, base_sha: $base_sha,
+    repo: $repo, primary_repo: $primary_repo,
+    mission_id: $mission_id, mission_slug: $mission_slug, run_ns: $run_ns,
+    base_branch: $base_branch, base_sha: $base_sha,
     scratch_dir: $scratch_dir, p3_zone_at_start: $p3_zone,
     started_at: $started_at, workers: $workers
-  }' > "$STATE_OUT"
+  }')
+herdr_atomic_write_json "$STATE_OUT" "$STATE_PAYLOAD"
+COMMITTED=1
 
-jq -c '{state_file: $sf, p3_zone: .p3_zone_at_start, started: [.workers[] | {slug, tier, model, launch_mode, agent_name, tab_id, pane_id}]}' --arg sf "$STATE_OUT" "$STATE_OUT"
+# Sync active workers to parent Mission archive (persistent awareness for main-session!)
+if [[ -n "$MISSION_ID" ]]; then
+  ACTIVE_BRIEF_JSON=$(jq -c '[.workers[] | {slug, status, tier, model, tab_id, tab_label}]' "$STATE_OUT")
+  W_NAMES=$(jq -r '[.workers[].slug] | join(", ")' "$STATE_OUT")
+  "$SCRIPT_DIR/herdr-mission-update.sh" --mission "$MISSION_ID" --repo "$PRIMARY_REPO" \
+    --status running --phase "wave_running" \
+    --summary "正在并行执行 ${TASK_COUNT} 个 Worker: ${W_NAMES}" \
+    --workers-json "$ACTIVE_BRIEF_JSON" >/dev/null 2>&1 || true
+fi
+
+jq -c '{state_file: $sf, run_ns, mission_id, p3_zone: .p3_zone_at_start, started: [.workers[] | {slug, tier, model, downgraded_reason, launch_mode, agent_name, tab_id, tab_label, pane_id}]}' --arg sf "$STATE_OUT" "$STATE_OUT"

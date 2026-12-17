@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Herdr 工作流 v3.0 — 一图看懂</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-soft: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #475569;
+    --dim: #94a3b8;
+
+    --blue: #2563eb;
+    --blue-soft: #eff6ff;
+    --blue-bd: #93c5fd;
+
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --amber-bd: #fcd34d;
+
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --green-bd: #6ee7b7;
+
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --purple-bd: #c4b5fd;
+
+    --cyan: #0891b2;
+    --cyan-soft: #ecfeff;
+    --cyan-bd: #67e8f9;
+
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --red-bd: #fca5a5;
+
+    --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    padding: 28px 20px 60px;
+  }
+
+  .wrap {
+    max-width: 1060px;
+    margin: 0 auto;
+  }
+
+  /* Title */
+  .hero {
+    text-align: center;
+    margin-bottom: 24px;
+  }
+  .hero h1 {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+  }
+  .hero p {
+    margin: 8px 0 0;
+    font-size: 15px;
+    color: var(--muted);
+  }
+
+  /* Stepper */
+  .stepper {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 20px;
+  }
+  .step-pill {
+    border: 1.5px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    padding: 9px 16px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.18s ease;
+    font-family: var(--sans);
+  }
+  .step-pill:hover { border-color: var(--blue-bd); color: var(--text); }
+  .step-pill.active {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.28);
+  }
+  .play-btn {
+    border: 1.5px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 9px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-left: 6px;
+  }
+  .play-btn:hover { background: var(--surface-soft); }
+  .play-btn.playing {
+    border-color: var(--green);
+    color: var(--green);
+    background: var(--green-soft);
+  }
+
+  /* Main Stage Card */
+  .stage {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+
+  /* Step Headline Banner */
+  .stage-head {
+    padding: 18px 24px;
+    background: linear-gradient(90deg, var(--blue-soft), #f8fafc);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .stage-head h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .stage-head p {
+    margin: 5px 0 0;
+    font-size: 14px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .nav-btns {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .nav-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .nav-btn:hover:not(:disabled) { background: var(--surface-soft); }
+  .nav-btn:disabled { opacity: 0.35; cursor: default; }
+  .nav-btn.primary {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+  }
+  .nav-btn.primary:hover:not(:disabled) { opacity: 0.92; }
+
+  /* Simulated Herdr Window Bar */
+  .herdr-mock {
+    margin: 20px 24px 0;
+    background: #0f172a;
+    color: #e2e8f0;
+    border-radius: 14px;
+    padding: 12px 16px;
+  }
+  .herdr-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 10px;
+  }
+  .mac-dots {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .mac-dots span {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .tabs-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-height: 36px;
+    align-items: center;
+  }
+  .tab-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #1e293b;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #f8fafc;
+    transition: all 0.3s ease;
+    animation: popIn 0.28s ease;
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.92); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .tab-chip.t-main { background: rgba(37, 99, 235, 0.25); border-color: #60a5fa; }
+  .tab-chip.t-work { background: rgba(217, 119, 6, 0.25); border-color: #fbbf24; }
+  .tab-chip.t-worker { background: rgba(8, 145, 178, 0.25); border-color: #22d3ee; font-weight: 500; font-size: 12.5px; }
+  .tab-chip.t-done { background: rgba(5, 150, 105, 0.28); border-color: #34d399; }
+  .tab-chip.t-branch { background: rgba(124, 58, 237, 0.28); border-color: #a78bfa; }
+  .tab-chip.t-gone {
+    background: transparent;
+    border-style: dashed;
+    border-color: #475569;
+    color: #64748b;
+    text-decoration: line-through;
+    font-size: 12px;
+  }
+  .tab-tag {
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.12);
+    font-weight: 500;
+  }
+
+  /* Clean Visual Diagram Area */
+  .diagram {
+    padding: 24px 24px 26px;
+  }
+
+  .tier {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .arrow-down {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin: 10px 0;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .arrow-line {
+    width: 2px;
+    height: 16px;
+    background: var(--blue-bd);
+  }
+  .arrow-pill {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .arrow-tip {
+    width: 0;
+    height: 0;
+    border-left: 6px solid transparent;
+    border-right: 6px solid transparent;
+    border-top: 8px solid var(--blue-bd);
+  }
+
+  .row {
+    width: 100%;
+    display: grid;
+    gap: 16px;
+    justify-content: center;
+  }
+  .row.cols-1 { grid-template-columns: minmax(0, 520px); }
+  .row.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .row.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 760px) {
+    .row.cols-2, .row.cols-3 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    border-radius: 16px;
+    padding: 16px 18px;
+    border: 2px solid var(--border);
+    background: var(--surface);
+    transition: all 0.25s ease;
+    animation: fadeUp 0.28s ease;
+  }
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .card.blue   { background: var(--blue-soft); border-color: var(--blue-bd); }
+  .card.amber  { background: var(--amber-soft); border-color: var(--amber-bd); }
+  .card.green  { background: var(--green-soft); border-color: var(--green-bd); }
+  .card.purple { background: var(--purple-soft); border-color: var(--purple-bd); }
+  .card.cyan   { background: var(--cyan-soft); border-color: var(--cyan-bd); }
+  .card.red    { background: var(--red-soft); border-color: var(--red-bd); }
+  .card.dashed { background: var(--surface-soft); border-style: dashed; border-color: #cbd5e1; color: var(--muted); }
+
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .card-title {
+    font-size: 16px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge.blue   { background: var(--blue); color: #fff; }
+  .badge.amber  { background: var(--amber); color: #fff; }
+  .badge.green  { background: var(--green); color: #fff; }
+  .badge.purple { background: var(--purple); color: #fff; }
+  .badge.cyan   { background: var(--cyan); color: #fff; }
+  .badge.gray   { background: #64748b; color: #fff; }
+
+  .card-body {
+    font-size: 13.5px;
+    color: var(--muted);
+    line-height: 1.65;
+  }
+  .card-body strong { color: var(--text); }
+
+  .room-tag {
+    display: inline-block;
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(15, 23, 42, 0.1);
+    color: var(--text);
+  }
+
+  .mini-workers {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px dashed rgba(15, 23, 42, 0.15);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .mini-w {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: #fff;
+    border: 1px solid var(--cyan-bd);
+    color: var(--cyan);
+  }
+  .mini-w.closed {
+    border-style: dashed;
+    border-color: #cbd5e1;
+    color: #94a3b8;
+    text-decoration: line-through;
+  }
+
+  /* 3 Simple Guarantees */
+  .guarantees {
+    margin-top: 22px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 780px) {
+    .guarantees { grid-template-columns: 1fr; }
+  }
+  .g-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .g-card h3 {
+    margin: 0 0 6px;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .g-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+
+  /* Collapsible Tech Details */
+  details.tech {
+    margin-top: 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 18px;
+  }
+  details.tech summary {
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--muted);
+    user-select: none;
+  }
+  details.tech ul {
+    margin: 12px 0 4px;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.75;
+  }
+  details.tech code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--surface-soft);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text);
+  }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>Herdr 工作流 v3.0：4 步看懂怎么运转</h1>
+    <p>把「聊需求」和「写代码合并」彻底拆开 —— 主窗口永远不卡，多需求并行绝不抢 Git</p>
+  </header>
+
+  <!-- Step Switcher -->
+  <nav class="stepper" id="stepper">
+    <button class="step-pill active" data-step="0">第 1 步：聊需求 A，秒派负责人</button>
+    <button class="step-pill" data-step="1">第 2 步：无缝聊需求 B，两边并行</button>
+    <button class="step-pill" data-step="2">第 3 步：小兵干完自动关，排队合代码</button>
+    <button class="step-pill" data-step="3">第 4 步：两种交差 &amp; 保留 Tab 验收</button>
+    <button class="play-btn" id="playBtn">▶ 自动播放</button>
+  </nav>
+
+  <!-- Interactive Storyboard Stage -->
+  <section class="stage">
+    <div class="stage-head">
+      <div>
+        <h2 id="stepTitle"></h2>
+        <p id="stepDesc"></p>
+      </div>
+      <div class="nav-btns">
+        <button class="nav-btn" id="prevBtn">← 上一步</button>
+        <button class="nav-btn primary" id="nextBtn">下一步 →</button>
+      </div>
+    </div>
+
+    <!-- Real Herdr Tab Bar Simulation -->
+    <div class="herdr-mock">
+      <div class="herdr-top">
+        <div class="mac-dots">
+          <span style="background:#ef4444"></span>
+          <span style="background:#f59e0b"></span>
+          <span style="background:#22c55e"></span>
+          <span style="margin-left:8px;color:#e2e8f0;font-weight:600">当前 Herdr 项目窗口（1 个项目 = 1 个 Workspace）</span>
+        </div>
+        <span id="tabCaption">此时你的 Tab 栏</span>
+      </div>
+      <div class="tabs-row" id="tabsRow"></div>
+    </div>
+
+    <!-- Minimalist 3-Layer Diagram -->
+    <div class="diagram" id="diagram"></div>
+  </section>
+
+  <!-- 4 Plain-Language Answers -->
+  <section class="guarantees" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+    <div class="g-card">
+      <h3>① 为什么主窗口不再被阻塞？</h3>
+      <p><strong>main-session 只负责陪你聊需求 + 派人。</strong>需求聊清楚，花 2 秒派出一个负责人 Tab，主窗口立刻空闲，不盯进度、不被打断，随时聊下一个需求。</p>
+    </div>
+    <div class="g-card">
+      <h3>② 主窗口怎么一直记得外面在干嘛？</h3>
+      <p><strong>持久化状态板 + 自动同步（与分身同生共死）。</strong>哪怕主窗口压缩上下文或重开，也能实时看到每个活着的分身进度；一旦你验收完关掉分身 Tab，主窗口自动清账不背历史包袱。</p>
+    </div>
+    <div class="g-card">
+      <h3>③ 两个需求同时干，怎么不抢 Git？</h3>
+      <p><strong>每人发一间独立房间（Worktree）和独立分支。</strong>需求 A 和需求 B 各自在自己房间里带小兵干活、合并，<strong>全程谁都不碰你主目录里的文件</strong>。</p>
+    </div>
+    <div class="g-card">
+      <h3>④ 合并冲突和不同目标分支怎么处理？</h3>
+      <p><strong>最终合入走排队门：</strong>A 先合完，B 发现目标分支变了就自己在房间里对齐最新代码、重测通过再合入。且支持合到 <code>dev</code> / <code>main</code>，或先留独立测试分支等你测完再合。</p>
+    </div>
+  </section>
+
+  <!-- Collapsible Technical Mapping -->
+  <details class="tech">
+    <summary>展开查看：底层对应的技术机制（给需要了解实现细节时看）</summary>
+    <ul>
+      <li><strong>持久化生命周期同步</strong>：在 <code>.git/herdr/missions/</code> 实时保存存活 Mission 档案，由 Antigravity 原生 <code>SessionStart</code> + <code>PreInvocation</code> Hook 增量同步给 <code>main-session</code>（无变化 0 Token，支持 <code>/compact</code> 与重开自动恢复，Tab 关闭自动摘除）。</li>
+      <li><strong>房间隔离</strong>：每个负责人拥有独立 Worktree <code>.worktrees/&lt;repo&gt;/&lt;id&gt;/_mission</code>；它派出的小兵从它的分支再拉二级 Worktree，小兵干完只合回负责人的房间。</li>
+      <li><strong>防抢 Git 的锁</strong>：在 <code>.git/herdr/</code> 放置轻量文件锁（<code>git-meta.lock</code> 保护 worktree 增删，<code>land.lock</code> 保护最终合入，<code>settings.lock</code> 保护预信任白名单）。</li>
+      <li><strong>目标分支灵活切换</strong>：合入目标默认跟随派单时当前分支（如 <code>dev</code> / <code>feat/v2</code> / <code>main</code>），也支持 <code>--delivery branch</code> 先出独立待测分支；目标分支未在主目录检出时用 Git 原子 <code>update-ref</code> 推进，完全不碰主目录。</li>
+      <li><strong>热验收不报错</strong>：合入完成后自动关闭所有小兵 Tab，保留负责人 Tab 及其工作目录（方便你进 Tab 验收或让它顺手补改）；你随时手动关 Tab 后，残留目录会在下次执行时自动静默清理。</li>
+    </ul>
+  </details>
+</div>
+
+<script>
+  const STEPS = [
+    {
+      title: "第 1 步：在主窗口聊完「需求 A」，2 秒派出负责人",
+      desc: "你进入项目打开 main-session。和它聊完需求 A 后，它立刻新建一个「需求 A 负责人」Tab 把活交出去，然后 main-session 马上恢复空闲！",
+      tabCaption: "只多了 1 个负责人 Tab，主窗口依然空闲",
+      tabs: [
+        { label: "main", tag: "空闲 · 随时可聊", cls: "t-main" },
+        { label: "◆ 登录改造", tag: "需求A 负责人刚开工", cls: "t-work" }
+      ],
+      html: `
+        <div class="tier">
+          <div class="row cols-1">
+            <div class="card blue">
+              <div class="card-top">
+                <div class="card-title">💬 main-session（你的大管家）</div>
+                <span class="badge blue">立刻恢复空闲</span>
+              </div>
+              <div class="card-body">
+                只做 2 件事：<strong>陪你把需求聊清楚</strong> → <strong>写好任务单派给负责人</strong>。<br/>
+                不自己写代码，也不等结果，2 秒交差完毕，立刻可以聊下一个需求！
+              </div>
+              <span class="room-tag">位置：你的主项目目录（全程保持干净）</span>
+            </div>
+          </div>
+
+          <div class="arrow-down">
+            <div class="arrow-line"></div>
+            <div class="arrow-pill">派单（2 秒完成，不阻塞主窗口）</div>
+            <div class="arrow-line"></div>
+            <div class="arrow-tip"></div>
+          </div>
+
+          <div class="row cols-1">
+            <div class="card amber">
+              <div class="card-top">
+                <div class="card-title">🧑‍💼 ◆ 登录改造（需求 A 负责人）</div>
+                <span class="badge amber">独立规划中</span>
+              </div>
+              <div class="card-body">
+                拿到需求 A 的任务单，进入自己的<strong>独立房间 + 独立分支</strong>。<br/>
+                接下来由它全权负责：写开发计划 → 拆任务 → 派小兵干活 → 验收 → 合代码。
+              </div>
+              <span class="room-tag">独立房间 A · 分支 mission/登录改造</span>
+            </div>
+          </div>
+        </div>
+      `
+    },
+    {
+      title: "第 2 步：A 在干活，你无缝继续聊「需求 B」并再派一人",
+      desc: "此时「登录改造」已经自己派出 2 个小兵在干活；你完全不受影响，直接跟 main-session 聊需求 B（比如「新编辑器」），甚至可以指定它「先建独立分支，做完别合 main」。",
+      tabCaption: "同一个项目窗口内，用前缀一眼分清谁归谁",
+      tabs: [
+        { label: "main", tag: "空闲 · 随时可聊", cls: "t-main" },
+        { label: "◆ 登录改造", tag: "带小兵干活中", cls: "t-work" },
+        { label: "登录/接口", tag: "小兵1", cls: "t-worker" },
+        { label: "登录/页面", tag: "小兵2", cls: "t-worker" },
+        { label: "◆ 新编辑器", tag: "需求B 刚派出", cls: "t-branch" }
+      ],
+      html: `
+        <div class="tier">
+          <div class="row cols-1">
+            <div class="card blue">
+              <div class="card-top">
+                <div class="card-title">💬 main-session（你的大管家）</div>
+                <span class="badge blue">派完 B 继续空闲</span>
+              </div>
+              <div class="card-body">
+                派 B 之前会顺手瞄一眼：<strong>“B 要改的文件跟 A 撞不撞？”</strong><br/>
+                不撞直接并行；如果高度撞车，会问你：<strong>直接并行</strong>，还是<strong>等 A 做完自动接着开 B</strong>？
+              </div>
+            </div>
+          </div>
+
+          <div class="arrow-down">
+            <div class="arrow-line"></div>
+            <div class="arrow-pill">A 与 B 各进各的独立房间，完全不碰主目录、绝不抢 Git</div>
+            <div class="arrow-line"></div>
+            <div class="arrow-tip"></div>
+          </div>
+
+          <div class="row cols-2">
+            <div class="card amber">
+              <div class="card-top">
+                <div class="card-title">🧑‍💼 ◆ 登录改造（需求 A）</div>
+                <span class="badge amber">目标：合回 dev</span>
+              </div>
+              <div class="card-body">
+                按 Herdr 工作流拆出 2 个并行小兵，小兵都从 A 的分支拉出、也只合回 A 的房间。
+              </div>
+              <span class="room-tag">独立房间 A · 分支 mission/登录改造</span>
+              <div class="mini-workers">
+                <span class="mini-w">🤖 小兵：登录/接口（干活中）</span>
+                <span class="mini-w">🤖 小兵：登录/页面（干活中）</span>
+              </div>
+            </div>
+
+            <div class="card purple">
+              <div class="card-top">
+                <div class="card-title">🧑‍💼 ◆ 新编辑器（需求 B）</div>
+                <span class="badge purple">目标：先留独立测试分支</span>
+              </div>
+              <div class="card-body">
+                拿到需求 B 的独立房间，基于 <strong>main</strong> 切出 <strong>feat/新编辑器</strong> 分支，开始规划与派小兵。
+              </div>
+              <span class="room-tag">独立房间 B · 分支 feat/新编辑器</span>
+              <div class="mini-workers">
+                <span class="mini-w">🤖 准备派出 B 的小兵...</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `
+    },
+    {
+      title: "第 3 步：小兵干完自动关，合回目标分支时「排队 + 自愈」",
+      desc: "每个需求的小兵干完活，代码合回各自负责人的房间，小兵 Tab 立刻自动关闭。当多个需求都要往同一个分支（如 dev 或 main）合并时，排队逐个进入，避免冲突打架！",
+      tabCaption: "小兵 Tab 已自动关闭，Tab 栏立刻变清爽",
+      tabs: [
+        { label: "main", tag: "空闲", cls: "t-main" },
+        { label: "✓ 登录改造", tag: "已合入 dev", cls: "t-done" },
+        { label: "登录/接口", tag: "已自动关", cls: "t-gone" },
+        { label: "登录/页面", tag: "已自动关", cls: "t-gone" },
+        { label: "◆ 导出功能", tag: "排队合并中", cls: "t-work" }
+      ],
+      html: `
+        <div class="tier">
+          <div class="row cols-2">
+            <div class="card green">
+              <div class="card-top">
+                <div class="card-title">1️⃣ 需求 A 先到合并门</div>
+                <span class="badge green">直接合并成功 ✓</span>
+              </div>
+              <div class="card-body">
+                小兵们都已自动关闭，A 在自己房间全部测试通过。<br/>
+                进入<strong>合并排队门</strong>：发现目标分支（如 <strong>dev</strong>）没变化 → <strong>瞬间安全合入</strong>！
+              </div>
+              <div class="mini-workers">
+                <span class="mini-w closed">登录/接口（已关）</span>
+                <span class="mini-w closed">登录/页面（已关）</span>
+              </div>
+            </div>
+
+            <div class="card amber">
+              <div class="card-top">
+                <div class="card-title">2️⃣ 另一需求后到合并门</div>
+                <span class="badge amber">自动对齐 + 自愈</span>
+              </div>
+              <div class="card-body">
+                发现目标分支刚刚被 A 更新了 → <strong>立刻退出排队，回到自己房间拉入 A 的新代码</strong>：<br/>
+                • 没冲突：重跑一遍测试通过 → 重新排队秒合！<br/>
+                • 有冲突：<strong>负责人自己最懂这个需求，当场解完冲突测绿再合</strong>（拿不准才弹窗叫你）。
+              </div>
+            </div>
+          </div>
+
+          <div class="arrow-down">
+            <div class="arrow-line"></div>
+            <div class="arrow-pill">🚪 合并排队门（同一时刻只放 1 个人写入，绝不弄坏你的主目录）</div>
+            <div class="arrow-line"></div>
+            <div class="arrow-tip"></div>
+          </div>
+
+          <div class="row cols-1">
+            <div class="card green">
+              <div class="card-top">
+                <div class="card-title">🎯 目标分支安全更新（支持 dev / feat / main）</div>
+                <span class="badge green">零损坏 · 全绿提交</span>
+              </div>
+              <div class="card-body">
+                • 如果你主目录正在别的分支干活：后台直接更新目标分支，<strong>完全不碰你的主目录</strong>。<br/>
+                • 如果你主目录正好在这个分支且有未保存改动：<strong>绝不覆盖你的文件</strong>，弹窗提醒你保存后再合。
+              </div>
+            </div>
+          </div>
+        </div>
+      `
+    },
+    {
+      title: "第 4 步：两种交差方式，都保留「负责人 Tab」等你进场验收",
+      desc: "小兵早就全自动关掉了，Tab 栏只留下干干净净的负责人 Tab。你可以随时点进去看结果、跑测试、甚至让它顺手再改两行；满意后关掉即可自动清理。",
+      tabCaption: "最终清爽状态：主窗口 + 两个等你验收的负责人 Tab",
+      tabs: [
+        { label: "main", tag: "空闲 · 聊需求C", cls: "t-main" },
+        { label: "✓ 登录改造", tag: "已合入 dev · 点我验收", cls: "t-done" },
+        { label: "⚑ 新编辑器", tag: "独立分支 · 等你手测", cls: "t-branch" }
+      ],
+      html: `
+        <div class="tier">
+          <div class="row cols-2">
+            <div class="card green">
+              <div class="card-top">
+                <div class="card-title">✅ 交差方式 1：已合入目标分支</div>
+                <span class="badge green">Tab 显示 ✓</span>
+              </div>
+              <div class="card-body">
+                <strong>例子：✓ 登录改造（已合入 dev）</strong><br/>
+                • 小兵 Tab 全关了，<strong>保留负责人 Tab 和它的文件夹</strong>。<br/>
+                • 点进去看总结报告；发现小瑕疵？<strong>直接在这个 Tab 里叫它补改再合一次</strong>。<br/>
+                • 验收满意：直接顺手 <code>Ctrl+W</code> 关掉 Tab（或一键清理），残留房间后台自动回收！
+              </div>
+              <span class="room-tag">桌面弹窗通知：“登录改造已合入 dev，请验收”</span>
+            </div>
+
+            <div class="card purple">
+              <div class="card-top">
+                <div class="card-title">🚩 交差方式 2：留在独立测试分支</div>
+                <span class="badge purple">Tab 显示 ⚑</span>
+              </div>
+              <div class="card-body">
+                <strong>例子：⚑ 新编辑器（分支 feat/新编辑器）</strong><br/>
+                • <strong>暂不合入 main</strong>，所有改动整整齐齐留在独立分支里。<br/>
+                • 你可以直接在它的独立文件夹跑服务手工测试（主目录依然稳稳在 main）。<br/>
+                • 测出问题当场叫它修；全部测完满意，对它说一句<strong>“合入 main”</strong>，自动走排队门安全合进 main！
+              </div>
+              <span class="room-tag">桌面弹窗通知：“feat/新编辑器 已就绪，请手测”</span>
+            </div>
+          </div>
+        </div>
+      `
+    }
+  ];
+
+  let idx = 0;
+  let timer = null;
+
+  function render() {
+    const s = STEPS[idx];
+    document.getElementById("stepTitle").textContent = s.title;
+    document.getElementById("stepDesc").textContent = s.desc;
+    document.getElementById("tabCaption").textContent = s.tabCaption;
+
+    document.getElementById("tabsRow").innerHTML = s.tabs.map(t => `
+      <div class="tab-chip ${t.cls}">
+        <span>${t.label}</span>
+        <span class="tab-tag">${t.tag}</span>
+      </div>
+    `).join("");
+
+    document.getElementById("diagram").innerHTML = s.html;
+
+    document.querySelectorAll(".step-pill").forEach((el, i) => {
+      el.classList.toggle("active", i === idx);
+    });
+    document.getElementById("prevBtn").disabled = idx === 0;
+    document.getElementById("nextBtn").disabled = idx === STEPS.length - 1;
+  }
+
+  function stopPlay() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+      const btn = document.getElementById("playBtn");
+      btn.textContent = "▶ 自动播放";
+      btn.classList.remove("playing");
+    }
+  }
+
+  document.querySelectorAll(".step-pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      stopPlay();
+      idx = Number(btn.dataset.step);
+      render();
+    });
+  });
+
+  document.getElementById("prevBtn").addEventListener("click", () => {
+    stopPlay();
+    if (idx > 0) { idx--; render(); }
+  });
+
+  document.getElementById("nextBtn").addEventListener("click", () => {
+    stopPlay();
+    if (idx < STEPS.length - 1) { idx++; render(); }
+  });
+
+  document.getElementById("playBtn").addEventListener("click", () => {
+    const btn = document.getElementById("playBtn");
+    if (timer) {
+      stopPlay();
+      return;
+    }
+    btn.textContent = "⏸ 暂停播放";
+    btn.classList.add("playing");
+    timer = setInterval(() => {
+      idx = (idx + 1) % STEPS.length;
+      render();
+    }, 3600);
+  });
+
+  render();
+</script>
+</body>
+</html>
