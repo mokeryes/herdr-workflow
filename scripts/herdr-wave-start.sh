@@ -14,8 +14,8 @@
 #       "slug": "auth-api",
 #       "brief": "/abs/path/to/auth-api.brief.md",
 #       "tier": "L2",                          # L1|L2|L3|L4
-#       "model": "Gemini 4 Neon (Medium)",     # optional
-#       "effort": "medium",                    # optional
+#       "model": "gemini-helium-xhigh",        # optional (canonical ID or display label)
+#       "effort": "high",                      # optional (ignored if model encodes effort or is Orchestrator)
 #       "mode": "auto",                        # auto|plan|accept-edits
 #       "timeout": "15m",                      # optional
 #       "launch_mode": "interactive",          # interactive (default) | headless
@@ -131,7 +131,7 @@ p3_readonly = 0
 for t in m.get("tasks", []):
     model = (t.get("model") or "").lower()
     mode = (t.get("mode") or ("plan" if t.get("tier") == "L4" else "auto")).lower()
-    if "claude" not in model:
+    if not any(k in model for k in ("claude", "gpt", "openai")):
         continue
     if mode == "plan":
         p3_readonly += 1
@@ -142,7 +142,7 @@ if zone == "red" and (p3_coding > 0 or p3_readonly > 0):
     print(f"ERROR: 3p quota zone is RED; refusing {p3_coding} coding + {p3_readonly} readonly 3p tasks. Switch to Gemini bucket.", file=sys.stderr)
     sys.exit(1)
 if zone == "yellow" and p3_coding > 0:
-    print(f"ERROR: 3p quota zone is YELLOW; 3p coding tasks are forbidden (found {p3_coding}). Switch coding workers to Gemini Neon.", file=sys.stderr)
+    print(f"ERROR: 3p quota zone is YELLOW; 3p coding tasks are forbidden (found {p3_coding}). Switch coding workers to gemini-4-neon-high or gemini-helium-xhigh.", file=sys.stderr)
     sys.exit(1)
 if zone == "green" and p3_coding > 1:
     print(f"ERROR: 3p coding concurrency limit exceeded (max 1 per wave, found {p3_coding}).", file=sys.stderr)
@@ -196,14 +196,15 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   NO_WT=$(jq -r '.no_worktree // false' <<< "$TASK")
 
   case "$TIER" in
-    L1) DEF_MODEL="Gemini 4 Hydrogen (Medium)"; DEF_EFFORT="low";    DEF_MODE="auto"; DEF_TIMEOUT="6m"  ;;
-    L2) DEF_MODEL="Gemini 4 Neon (Medium)";     DEF_EFFORT="medium"; DEF_MODE="auto"; DEF_TIMEOUT="15m" ;;
-    L3) DEF_MODEL="Gemini 4 Neon (High)";       DEF_EFFORT="high";   DEF_MODE="auto"; DEF_TIMEOUT="25m" ;;
-    L4) DEF_MODEL="Gemini 4 Carbon (Medium)";   DEF_EFFORT="medium"; DEF_MODE="plan"; DEF_TIMEOUT="10m" ;;
-    *)  DEF_MODEL="Gemini 4 Neon (Medium)";     DEF_EFFORT="medium"; DEF_MODE="auto"; DEF_TIMEOUT="15m" ;;
+    L1) DEF_MODEL="gemini-helium-high";   DEF_EFFORT=""; DEF_MODE="auto"; DEF_TIMEOUT="8m"  ;;
+    L2) DEF_MODEL="gemini-helium-xhigh";  DEF_EFFORT=""; DEF_MODE="auto"; DEF_TIMEOUT="15m" ;;
+    L3) DEF_MODEL="gemini-4-neon-high";   DEF_EFFORT=""; DEF_MODE="auto"; DEF_TIMEOUT="25m" ;;
+    L4) DEF_MODEL="gemini-4-carbon-high"; DEF_EFFORT=""; DEF_MODE="plan"; DEF_TIMEOUT="10m" ;;
+    *)  DEF_MODEL="gemini-helium-xhigh";  DEF_EFFORT=""; DEF_MODE="auto"; DEF_TIMEOUT="15m" ;;
   esac
 
-  MODEL=$(jq -r --arg d "$DEF_MODEL" '.model // $d' <<< "$TASK")
+  RAW_MODEL=$(jq -r --arg d "$DEF_MODEL" '.model // $d' <<< "$TASK")
+  MODEL=$(herdr_normalize_model "$RAW_MODEL")
   EFFORT=$(jq -r --arg d "$DEF_EFFORT" '.effort // $d' <<< "$TASK")
   MODE=$(jq -r --arg d "$DEF_MODE" '.mode // $d' <<< "$TASK")
   TIMEOUT=$(jq -r --arg d "$DEF_TIMEOUT" '.timeout // $d' <<< "$TASK")
@@ -217,7 +218,7 @@ for (( i=0; i<TASK_COUNT; i++ )); do
   BUCKET="gemini"
   QUOTA_SLOT_ID=""
   DOWNGRADED_REASON=""
-  if grep -qi "claude" <<< "$MODEL"; then
+  if herdr_model_is_3p "$MODEL"; then
     BUCKET="3p"
   fi
 
@@ -280,7 +281,7 @@ for (( i=0; i<TASK_COUNT; i++ )); do
       RB_SLOTS+=("$QUOTA_SLOT_ID")
     else
       # Another Mission already holds the global 3p coding slot: gracefully fall back to Gemini Neon High!
-      MODEL="Gemini 4 Neon (High)"
+      MODEL="gemini-4-neon-high"
       BUCKET="gemini"
       DOWNGRADED_REASON="global_3p_slot_busy"
     fi
@@ -295,8 +296,13 @@ for (( i=0; i<TASK_COUNT; i++ )); do
 
   AGENT_NAME=""
   EFFORT_ARGS=()
-  if [[ -n "$EFFORT" && "$EFFORT" != "none" ]] && ! grep -qiE '\((low|medium|high|xhigh|max)\)$|-(low|medium|high|xhigh|max)$' <<< "$MODEL"; then
+  if [[ -n "$EFFORT" && "$EFFORT" != "none" ]] && herdr_model_supports_effort "$MODEL"; then
     EFFORT_ARGS=(--effort "$EFFORT")
+  fi
+  ORCH_SETTINGS=$(herdr_orchestrator_settings_json "$MODEL")
+  SETTINGS_ARGS=()
+  if [[ -n "$ORCH_SETTINGS" ]]; then
+    SETTINGS_ARGS=(--settings "$ORCH_SETTINGS")
   fi
 
   STARTED_EPOCH="$(date +%s)"
@@ -317,7 +323,7 @@ for (( i=0; i<TASK_COUNT; i++ )); do
     fi
 
     herdr agent start "$AGENT_NAME" --kind agy --pane "$PANE_ID" --timeout 10000 -- \
-      --model "$MODEL" --mode "$MODE" "${EFFORT_ARGS[@]}" \
+      --model "$MODEL" --mode "$MODE" ${EFFORT_ARGS[@]+"${EFFORT_ARGS[@]}"} ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} \
       -i "$INIT_PROMPT" >/dev/null || true
     CREATED_INTERACTIVE+=("$AGENT_NAME|$PANE_ID")
   else
@@ -325,12 +331,16 @@ for (( i=0; i<TASK_COUNT; i++ )); do
     if (( ${#EFFORT_ARGS[@]} > 0 )); then
       EFFORT_CLI=" --effort $(printf '%q' "$EFFORT")"
     fi
+    SETTINGS_CLI=""
+    if (( ${#SETTINGS_ARGS[@]} > 0 )); then
+      SETTINGS_CLI=" --settings $(printf '%q' "$ORCH_SETTINGS")"
+    fi
     cat > "$RUN_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
 cd $(printf '%q' "$WT_PATH")
 agy --model $(printf '%q' "$MODEL") \
-    --mode $(printf '%q' "$MODE")${EFFORT_CLI} \
+    --mode $(printf '%q' "$MODE")${EFFORT_CLI}${SETTINGS_CLI} \
     --print-timeout $(printf '%q' "$TIMEOUT") \
     -p $(printf '%q' "请立即读取 ${BRIEF} 并严格按其中全部要求完成任务。最后一步将结构化总结写入 ${DONE_FILE}（若为只读 --mode plan 则直接输出完整 Markdown 报告到 stdout）。") \
     --output-format json > $(printf '%q' "$RESULT_FILE") 2> $(printf '%q' "$ERR_FILE")

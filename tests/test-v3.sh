@@ -251,7 +251,7 @@ jq -n --arg repo "$WT_A" --arg mid "$MID_A" --arg sc "$TMP_ROOT/sc_a" --arg br "
   ]}' > "$W_MAN_A"
 
 WS_A=$("$SCRIPTS/herdr-wave-start.sh" --manifest "$W_MAN_A" --state "$TMP_ROOT/sc_a/state.json")
-assert_eq "Mission A acquired global 3p slot" "$(jq -r '.started[0].model' <<< "$WS_A")" "Claude Sonnet 5.5 (High)"
+assert_eq "Mission A acquired global 3p slot (normalized ID)" "$(jq -r '.started[0].model' <<< "$WS_A")" "claude-sonnet-5-5-high"
 assert_eq "Worker Tab grouped as auth/api" "$(jq -r '.started[0].tab_label' <<< "$WS_A")" "auth/api"
 REV_WT=$(jq -r '.workers[1].worktree' "$TMP_ROOT/sc_a/state.json")
 assert_eq "L4 uses detached snapshot WT (not primary repo)" "$([[ "$REV_WT" != "$PROJECT" && -d "$REV_WT" ]] && echo yes || echo no)" "yes"
@@ -264,7 +264,7 @@ jq -n --arg repo "$WT_B" --arg mid "$MID_B" --arg sc "$TMP_ROOT/sc_b" --arg br "
   ]}' > "$W_MAN_B"
 
 WS_B=$("$SCRIPTS/herdr-wave-start.sh" --manifest "$W_MAN_B" --state "$TMP_ROOT/sc_b/state.json")
-assert_eq "Mission B auto-downgraded when global 3p slot busy" "$(jq -r '.started[0].model' <<< "$WS_B")" "Gemini 4 Neon (High)"
+assert_eq "Mission B auto-downgraded when global 3p slot busy" "$(jq -r '.started[0].model' <<< "$WS_B")" "gemini-4-neon-high"
 assert_eq "Downgrade reason recorded" "$(jq -r '.started[0].downgraded_reason' <<< "$WS_B")" "global_3p_slot_busy"
 
 # Commit work inside workers and reap into respective _mission worktrees
@@ -408,6 +408,60 @@ BRANCHES_AFTER=$(git -C "$PROJECT" branch --list 'herdr/*' | wc -l | tr -d ' ')
 assert_eq "Broken manifest failed cleanly (non-zero)" "$([[ "$RC_BAD" -ne 0 ]] && echo fail || echo ok)" "fail"
 assert_eq "Rollback closed partial Tab (zero leak)" "$TABS_AFTER" "$TABS_BEFORE"
 assert_eq "Rollback deleted partial Branch (zero leak)" "$BRANCHES_AFTER" "$BRANCHES_BEFORE"
+
+echo "=== 9. Gemini Helium Routing, Legacy Label Normalization & Orchestrator Effort Guard ==="
+Q_OUT=$("$SCRIPTS/herdr-quota-check.sh")
+assert_eq "Quota check Lead defaults to gemini-4-neon-high" "$(jq -r '.routing.L1_mission_lead' <<< "$Q_OUT")" "gemini-4-neon-high"
+assert_eq "Quota check L1 Light routes to gemini-helium-high" "$(jq -r '.routing.L1_light' <<< "$Q_OUT")" "gemini-helium-high"
+assert_eq "Quota check L2 Main routes to gemini-helium-xhigh" "$(jq -r '.routing.L2_main' <<< "$Q_OUT")" "gemini-helium-xhigh"
+assert_eq "Quota check L3 Hard routes to gemini-4-neon-high" "$(jq -r '.routing.L3_hard' <<< "$Q_OUT")" "gemini-4-neon-high"
+assert_eq "Quota check L4 Expert (green) routes to claude-opus-5-5-medium" "$(jq -r '.routing.L4_expert' <<< "$Q_OUT")" "claude-opus-5-5-medium"
+
+# Test herdr-lib.sh model normalization & effort compatibility helpers
+# shellcheck source=../scripts/herdr-lib.sh
+source "$SCRIPTS/herdr-lib.sh"
+assert_eq "Normalize legacy Gemini 4 Neon (Medium)" "$(herdr_normalize_model 'Gemini 4 Neon (Medium)')" "gemini-4-neon-medium"
+assert_eq "Normalize legacy Gemini 4 Hydrogen (Medium)" "$(herdr_normalize_model 'Gemini 4 Hydrogen (Medium)')" "gemini-4-hydrogen-medium"
+assert_eq "Normalize current Gemini Helium (XHigh)" "$(herdr_normalize_model 'Gemini Helium (XHigh)')" "gemini-helium-xhigh"
+assert_eq "Normalize Orchestrator (Neon)" "$(herdr_normalize_model 'Orchestrator (Neon)')" "gemini-pro-orchestrator-neon"
+assert_eq "Effort supported for bare gemini-helium" "$(herdr_model_supports_effort 'gemini-helium' && echo yes || echo no)" "yes"
+assert_eq "Effort skipped when suffix present (gemini-helium-xhigh)" "$(herdr_model_supports_effort 'gemini-helium-xhigh' && echo yes || echo no)" "no"
+assert_eq "Effort skipped for Orchestrator" "$(herdr_model_supports_effort 'gemini-pro-orchestrator-neon' && echo yes || echo no)" "no"
+
+# Test default L1..L4 wave routing + Orchestrator effort guard & Helium executor --settings
+MODEL_MAN="$TMP_ROOT/models_wave.json"
+jq -n --arg repo "$PROJECT" --arg sc "$TMP_ROOT/sc_models" --arg br "$TMP_ROOT/w.md" \
+  '{repo:$repo, base_branch:"main", scratch_dir:$sc, tasks:[
+    {slug:"t-l1", brief:$br, tier:"L1"},
+    {slug:"t-l2", brief:$br, tier:"L2"},
+    {slug:"t-l3", brief:$br, tier:"L3"},
+    {slug:"t-l4", brief:$br, tier:"L4", no_worktree:true},
+    {slug:"t-orch", brief:$br, tier:"L2", model:"Orchestrator (Neon)", effort:"medium"}
+  ]}' > "$MODEL_MAN"
+: > "$MOCK_HERDR_LOG"
+WS_M=$("$SCRIPTS/herdr-wave-start.sh" --manifest "$MODEL_MAN" --state "$TMP_ROOT/sc_models/state.json")
+assert_eq "Wave L1 defaults to gemini-helium-high" "$(jq -r '.started[0].model' <<< "$WS_M")" "gemini-helium-high"
+assert_eq "Wave L2 defaults to gemini-helium-xhigh" "$(jq -r '.started[1].model' <<< "$WS_M")" "gemini-helium-xhigh"
+assert_eq "Wave L3 defaults to gemini-4-neon-high" "$(jq -r '.started[2].model' <<< "$WS_M")" "gemini-4-neon-high"
+assert_eq "Wave L4 defaults to gemini-4-carbon-high" "$(jq -r '.started[3].model' <<< "$WS_M")" "gemini-4-carbon-high"
+assert_eq "Wave Orchestrator normalized to gemini-pro-orchestrator-neon" "$(jq -r '.started[4].model' <<< "$WS_M")" "gemini-pro-orchestrator-neon"
+
+ORCH_CMD=$(grep "gemini-pro-orchestrator-neon" "$MOCK_HERDR_LOG" | head -n 1 || true)
+assert_eq "Orchestrator launch omits conflicting --effort" "$(grep -Fq -- '--effort' <<< "$ORCH_CMD" && echo has_effort || echo clean)" "clean"
+assert_contains "Orchestrator launch pairs Helium executor via --settings" "$ORCH_CMD" "gemini-helium-high"
+
+"$SCRIPTS/herdr-wave-reap.sh" --state "$TMP_ROOT/sc_models/state.json" --no-merge >/dev/null
+
+# Verify Mission Lead default model & legacy alias normalization on spawn
+echo "# Lead model test" > "$TMP_ROOT/lm.md"
+SP_LM=$("$SCRIPTS/herdr-mission-spawn.sh" --repo "$PROJECT" --slug lead-def --brief "$TMP_ROOT/lm.md" --target dev)
+MID_LM=$(jq -r '.mission_id' <<< "$SP_LM")
+assert_eq "Mission Lead defaults to gemini-4-neon-high" "$(jq -r '.model' "$PROJECT/.git/herdr/missions/${MID_LM}.json")" "gemini-4-neon-high"
+SP_LEG=$("$SCRIPTS/herdr-mission-spawn.sh" --repo "$PROJECT" --slug lead-leg --brief "$TMP_ROOT/lm.md" --target dev --model "Gemini 4 Neon (Medium)")
+MID_LEG=$(jq -r '.mission_id' <<< "$SP_LEG")
+assert_eq "Mission Lead normalizes legacy Gemini 4 Neon (Medium)" "$(jq -r '.model' "$PROJECT/.git/herdr/missions/${MID_LEG}.json")" "gemini-4-neon-medium"
+"$SCRIPTS/herdr-mission-clean.sh" --repo "$PROJECT" "$MID_LM" --force >/dev/null
+"$SCRIPTS/herdr-mission-clean.sh" --repo "$PROJECT" "$MID_LEG" --force >/dev/null
 
 echo ""
 echo "========================================"

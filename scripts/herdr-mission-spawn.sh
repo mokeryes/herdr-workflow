@@ -17,7 +17,7 @@
 #   --verify-cmd <cmd>        Integration verification command run before landing
 #   --merge-style <no-ff|ff>  Landing commit style (default: no-ff)
 #   --after <id-or-slug>      Queue this mission until the referenced mission lands, then auto-start
-#   --model <name>            Lead model (default: "Gemini 4 Neon (Medium)")
+#   --model <name>            Lead model (default: "gemini-4-neon-high")
 #   --effort <level>          Optional reasoning effort
 #   --launch-queued <id>      Internal: materialize a previously queued mission
 set -euo pipefail
@@ -39,7 +39,7 @@ WRITE_SET=""
 VERIFY_CMD=""
 MERGE_STYLE="no-ff"
 AFTER_QUERY=""
-MODEL="Gemini 4 Neon (Medium)"
+MODEL="gemini-4-neon-high"
 EFFORT=""
 LAUNCH_QUEUED=""
 
@@ -135,7 +135,8 @@ if [[ -n "$LAUNCH_QUEUED" ]]; then
   WRITE_SET=$(jq -r '(.write_set // []) | join(",")' "$MISSION_FILE")
   VERIFY_CMD=$(jq -r '.verify_cmd // empty' "$MISSION_FILE")
   MERGE_STYLE=$(jq -r '.merge_style // "no-ff"' "$MISSION_FILE")
-  MODEL=$(jq -r '.model // "Gemini 4 Neon (Medium)"' "$MISSION_FILE")
+  MODEL=$(jq -r '.model // "gemini-4-neon-high"' "$MISSION_FILE")
+  MODEL=$(herdr_normalize_model "$MODEL")
   EFFORT=$(jq -r '.effort // empty' "$MISSION_FILE")
 else
   if [[ -z "$SLUG" || -z "$BRIEF" || ! -f "$BRIEF" ]]; then
@@ -151,6 +152,7 @@ else
     exit 2
   fi
 
+  MODEL=$(herdr_normalize_model "$MODEL")
   CLEAN_SLUG=$(herdr_slugify "$SLUG")
   [[ -z "$CLEAN_SLUG" ]] && CLEAN_SLUG="mission"
   SLUG="$CLEAN_SLUG"
@@ -391,14 +393,19 @@ if herdr agent get "$AGENT_NAME" >/dev/null 2>&1; then
 fi
 
 EFFORT_ARGS=()
-if [[ -n "$EFFORT" && "$EFFORT" != "none" ]] && ! grep -qiE '\((low|medium|high|xhigh|max)\)$|-(low|medium|high|xhigh|max)$' <<< "$MODEL"; then
+if [[ -n "$EFFORT" && "$EFFORT" != "none" ]] && herdr_model_supports_effort "$MODEL"; then
   EFFORT_ARGS=(--effort "$EFFORT")
+fi
+ORCH_SETTINGS=$(herdr_orchestrator_settings_json "$MODEL")
+SETTINGS_ARGS=()
+if [[ -n "$ORCH_SETTINGS" ]]; then
+  SETTINGS_ARGS=(--settings "$ORCH_SETTINGS")
 fi
 
 INIT_PROMPT="请立即读取 ${LEAD_BOOTSTRAP} 与 ${BRIEF}，作为本需求的 Mission Lead 严格按 Herdr Workflow v3.0 独立完成规划、Wave 编排、验收与交付。"
 
 herdr agent start "$AGENT_NAME" --kind agy --pane "$PANE_ID" --timeout 10000 -- \
-  --model "$MODEL" --mode auto "${EFFORT_ARGS[@]}" \
+  --model "$MODEL" --mode auto ${EFFORT_ARGS[@]+"${EFFORT_ARGS[@]}"} ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} \
   -i "$INIT_PROMPT" >/dev/null || true
 
 # Fallback Trust-modal unlock

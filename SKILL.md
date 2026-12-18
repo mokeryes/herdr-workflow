@@ -92,24 +92,26 @@ description: >-
   --summary "<1句话方案与 Wave 计划>"
 ```
 
-### 2. 双桶配额探针与五级模型路由（全局 `3p` 槽位门控）
+### 2. 双桶配额探针与五级模型路由（少返工优先 + 全局 `3p` 槽位门控）
 每启动新 Wave 前先运行一次：
 ```bash
 "$SCRIPTS/herdr-quota-check.sh" --pretty
 ```
-基于 `agy usage --json` + 全局活跃 `3p` 编码槽位（跨所有并发 Mission 共享上限 ≤ 1）判定准入：
-- **🟢 绿区**（`3p-5h >= 40%` 且 `3p-weekly >= 30%`）：允许 L4 只读专家（并发 ≤ 2）+ **全机全局 ≤ 1 个** L3 `3p` 编码 Worker（若槽位已被其他 Mission 占用，`herdr-wave-start.sh` 自动无感降级为 `Gemini 4 Neon (High)`）；
+基于 `agy usage --json` + 全局活跃 `3p` 编码槽位（跨所有并发 Mission 共享上限 ≤ 1）判定准入；**脚本底层统一使用 `agy models` 规范 Model ID**（不受显示名改版影响，且 `herdr-lib.sh` 自动兼容归一化显示名/旧名）：
+- **🟢 绿区**（`3p-5h >= 40%` 且 `3p-weekly >= 30%`）：允许 L4 只读专家（并发 ≤ 2）+ **全机全局 ≤ 1 个** L3 `3p` 编码 Worker（若槽位已被其他 Mission 占用，`herdr-wave-start.sh` 自动无感降级为 `gemini-4-neon-high`）；
 - **🟡 黄区**（`3p-5h 20%~40%` 或 `3p-weekly 15%~30%`）：**禁派一切 `3p` 写代码任务**，仅留 `--mode plan` 只读 L4；
-- **🔴 红区**（`3p-5h < 20%` 或 `3p-weekly < 15%`）：**全禁 `3p`**，全部收敛回 `Gemini` 桶（L4 切 `Gemini 4 Carbon (Medium)`）。
+- **🔴 红区**（`3p-5h < 20%` 或 `3p-weekly < 15%`）：**全禁 `3p`**，全部收敛回 `Gemini` 桶（L4 切 `gemini-4-carbon-high`）。
 
-| 层级 | 角色与任务画像（不设文件数硬上限） | 默认主力（`Gemini` 桶） | `Claude (3p)` 刀刃策略 | 显式 Tab 启动参数 |
+> **少返工优先原则**：宁可多消耗额度，也要确保业务少返工——规划把关（L0/Lead）与复杂攻坚（L3）直接拉高档位 `Gemini Neon (High)`；主力干活（L1-W / L2-W）全面启用高纪律高速度的 **`Gemini Helium (High / XHigh)`** 满血档；凡涉及复杂状态机、并发锁或跨模块高耦合，Lead 直接划 L3 绝不强塞 L2 赌运气，L2 遇 3-Strike 熔断即升级 L3/L4。
+
+| 层级 | 角色与任务画像（不设文件数硬上限） | 默认主力（`Gemini` 桶，规范 ID） | `Claude (3p)` 刀刃策略 | 显式 Tab 启动参数 |
 | :--- | :--- | :--- | :--- | :--- |
-| **L0** | **`main-session` 前台总入口**：聊需求、查全局状态、秒级派单 | `Gemini 4 Neon (Medium)` | 不介入 | 常驻主目录 `$REPO` |
-| **L1-Lead** | **`Mission Lead` 需求负责人**：单需求规划、Wave 编排、验收、终局合入 | `Gemini 4 Neon (Medium)` 或 `Orchestrator (Neon)` | 不介入 | `◆<slug>`（`_mission` WT） |
-| **L1-W** | **轻量确定性 Worker**：文档、配置、i18n、机械重命名、样板单测 | `Gemini 4 Hydrogen (Low / Medium)` | **永不介入** | `-i --mode auto`（`6m`） |
-| **L2-W** | **主力业务编码（80% 流量）**：常规功能闭环、跨层联动、重构 | **`Gemini 4 Neon (Medium)`** | 仅 `Gemini-5h < 15%` 且全局 `3p` 槽位空闲时临时借道 | `-i --mode auto`（`15m`） |
-| **L3-W** | **核心攻坚 Worker**：复杂并发锁、状态机、底层协议、高耦合重构 | **`Gemini 4 Neon (High)`** | 绿区且全局槽位空闲时特批 `Claude Sonnet 5.5 (High)`（配自动同 Tab 切 Gemini 接力） | `-i --mode auto`（`25m`） |
-| **L4-W** | **短命只读专家（5~12 轮即焚）**：架构审校、3-Strike 二诊、异构 Review | `Gemini 4 Carbon (Medium)`（红区兜底） | **首选（绿/黄区）**：`Claude Opus 5.5 (Medium)` / `Sonnet 5.5 (High)` | `-i --mode plan`（`10m`，**detached 只读快照 WT**） |
+| **L0** | **`main-session` 前台总入口**：聊需求、查全局状态、秒级派单 | `gemini-4-neon-high`（`Gemini Neon (High)`，用户可自选 `xhigh`） | 不介入 | 常驻主目录 `$REPO` |
+| **L1-Lead** | **`Mission Lead` 需求负责人**：单需求规划、Wave 编排、抽检、解冲突、终局合入 | **`gemini-4-neon-high`**（可选 `gemini-pro-orchestrator-neon`，自动配 Helium executor） | 不介入 | `◆<slug>`（`_mission` WT） |
+| **L1-W** | **轻量确定性 Worker**：文档、配置、i18n、机械重命名、样板单测 | **`gemini-helium-high`**（`Gemini Helium (High)`，全面替代 Hydrogen） | **永不介入** | `-i --mode auto`（`8m`） |
+| **L2-W** | **主力业务编码（80% 流量）**：契约清晰的常规功能闭环、前后端接口/UI、模块内重构、业务单测 | **`gemini-helium-xhigh`**（`Gemini Helium (XHigh)` 满血档） | 仅 `Gemini-5h < 15%` 且全局 `3p` 槽位空闲时临时借道 `claude-sonnet-5-5-high` | `-i --mode auto`（`15m`） |
+| **L3-W** | **核心攻坚 Worker**：复杂并发锁、状态机、底层协议、跨模块高耦合重构 | **`gemini-4-neon-high`**（极难可提档 `gemini-4-neon-xhigh`） | 绿区且全局槽位空闲时特批 `claude-sonnet-5-5-high`（配自动同 Tab 切 Gemini 接力） | `-i --mode auto`（`25m`） |
+| **L4-W** | **短命只读专家（5~12 轮即焚）**：架构审校、3-Strike 二诊、异构 Review | `gemini-4-carbon-high`（红区兜底） | **首选（绿/黄区）**：`claude-opus-5-5-medium`（重度架构可用 `high`）/ `claude-sonnet-5-5-high` | `-i --mode plan`（`10m`，**detached 只读快照 WT**） |
 
 ### 3. Wave 拆解原则与 Worker Brief 必备条款
 - **单一可验证闭环**：不设文件数硬上限，只要拆开无法独立过类型检查/编译/单测就放同一个 Worker。
@@ -128,7 +130,7 @@ description: >-
    ```bash
    "$SCRIPTS/herdr-wave-watch.sh" --state "<scratch>/wave1/state.json" --poll 5
    ```
-   - 自动同步进展到 Mission 档案，并在 `3p` 配额耗尽时原地同 Tab WIP 快照 + 拉起干净 `Gemini 4 Neon (High)` 无损接力（禁用 `agy -r`）。
+   - 自动同步进展到 Mission 档案，并在 `3p` 配额耗尽时原地同 Tab WIP 快照 + 拉起干净 `gemini-4-neon-high`（`Gemini Neon (High)`）无损接力（禁用 `agy -r`）。
 3. **抽检 diff + 收割回 `_mission`（自动关闭全部 Worker Tabs）**：
    ```bash
    "$SCRIPTS/herdr-wave-reap.sh" --state "<scratch>/wave1/state.json"

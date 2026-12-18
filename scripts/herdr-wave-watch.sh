@@ -149,14 +149,14 @@ EOF
       relay_name="${relay_name:0:27}-r1"
     fi
     herdr agent start "$relay_name" --kind agy --pane "$pane_id" --timeout 10000 -- \
-      --model "Gemini 4 Neon (High)" --mode auto \
+      --model "gemini-4-neon-high" --mode auto \
       -i "请立即读取并执行 ${relay_prompt}；完成后将完工信标写入 ${done_file}。" >/dev/null 2>&1 || true
 
     local tmp="${STATE_FILE}.tmp"
     jq --argjson idx "$idx" --arg wip "$wip_sha" --arg an "$relay_name" --argjson ep "$now_ep" \
       '.workers[$idx].status = "running_relayed"
        | .workers[$idx].bucket = "gemini"
-       | .workers[$idx].model = "Gemini 4 Neon (High)"
+       | .workers[$idx].model = "gemini-4-neon-high"
        | .workers[$idx].launch_mode = "interactive"
        | .workers[$idx].agent_name = $an
        | .workers[$idx].started_epoch = $ep
@@ -170,7 +170,7 @@ EOF
 #!/usr/bin/env bash
 set -uo pipefail
 cd $(printf '%q' "$wt")
-agy --model 'Gemini 4 Neon (High)' --mode auto --print-timeout 15m \
+agy --model 'gemini-4-neon-high' --mode auto --print-timeout 15m \
     -p $(printf '%q' "请立即读取并执行 ${relay_prompt}") \
     --output-format json > $(printf '%q' "$res_file") 2> $(printf '%q' "$err_file")
 EC=\$?
@@ -184,7 +184,7 @@ EOF
     jq --argjson idx "$idx" --arg wip "$wip_sha" --argjson ep "$now_ep" \
       '.workers[$idx].status = "running_relayed"
        | .workers[$idx].bucket = "gemini"
-       | .workers[$idx].model = "Gemini 4 Neon (High)"
+       | .workers[$idx].model = "gemini-4-neon-high"
        | .workers[$idx].launch_mode = "headless"
        | .workers[$idx].started_epoch = $ep
        | .workers[$idx].failover_count += 1

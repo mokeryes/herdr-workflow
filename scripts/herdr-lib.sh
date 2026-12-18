@@ -85,6 +85,88 @@ herdr_now_iso() {
   date -u +"%Y-%m-%dT%H:%M:%SZ"
 }
 
+# --- Canonical Model Resolution & Effort / Orchestrator Helpers ---
+
+herdr_normalize_model() {
+  # Normalizes display labels (including legacy "Gemini 4 ..." names) to canonical `agy models` IDs.
+  # Already-canonical IDs and custom/unknown model names are passed through unchanged.
+  local raw="$1"
+  local trimmed lower
+  trimmed=$(printf '%s' "$raw" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  if [[ -z "$trimmed" ]]; then
+    printf '%s\n' ""
+    return 0
+  fi
+  lower=$(tr '[:upper:]' '[:lower:]' <<< "$trimmed" | sed -E 's/[[:space:]]+/ /g')
+  case "$lower" in
+    "gemini neon (low)"|"gemini 4 neon (low)")               printf '%s\n' "gemini-4-neon-low" ;;
+    "gemini neon (medium)"|"gemini 4 neon (medium)")         printf '%s\n' "gemini-4-neon-medium" ;;
+    "gemini neon (high)"|"gemini 4 neon (high)")             printf '%s\n' "gemini-4-neon-high" ;;
+    "gemini neon (xhigh)"|"gemini 4 neon (xhigh)"|"gemini neon (extra)"|"gemini 4 neon (extra)")
+                                                             printf '%s\n' "gemini-4-neon-xhigh" ;;
+    "gemini helium (low)"|"gemini 4 helium (low)")           printf '%s\n' "gemini-helium-low" ;;
+    "gemini helium (medium)"|"gemini 4 helium (medium)")     printf '%s\n' "gemini-helium-medium" ;;
+    "gemini helium (high)"|"gemini 4 helium (high)")         printf '%s\n' "gemini-helium-high" ;;
+    "gemini helium (xhigh)"|"gemini 4 helium (xhigh)"|"gemini helium (extra)"|"gemini 4 helium (extra)")
+                                                             printf '%s\n' "gemini-helium-xhigh" ;;
+    "gemini helium")                                         printf '%s\n' "gemini-helium" ;;
+    "gemini carbon (low)"|"gemini 4 carbon (low)")           printf '%s\n' "gemini-4-carbon-low" ;;
+    "gemini carbon (medium)"|"gemini 4 carbon (medium)")     printf '%s\n' "gemini-4-carbon-medium" ;;
+    "gemini carbon (high)"|"gemini 4 carbon (high)")         printf '%s\n' "gemini-4-carbon-high" ;;
+    "gemini hydrogen (low)"|"gemini 4 hydrogen (low)")       printf '%s\n' "gemini-4-hydrogen-low" ;;
+    "gemini hydrogen (medium)"|"gemini 4 hydrogen (medium)") printf '%s\n' "gemini-4-hydrogen-medium" ;;
+    "gemini hydrogen (high)"|"gemini 4 hydrogen (high)")     printf '%s\n' "gemini-4-hydrogen-high" ;;
+    "gemini hydrogen (xhigh)"|"gemini 4 hydrogen (xhigh)"|"gemini hydrogen (extra)"|"gemini 4 hydrogen (extra)")
+                                                             printf '%s\n' "gemini-4-hydrogen-xhigh" ;;
+    "orchestrator (neon)")                                   printf '%s\n' "gemini-pro-orchestrator-neon" ;;
+    "orchestrator (carbon)")                                 printf '%s\n' "gemini-pro-orchestrator" ;;
+    "claude opus 5.5 (low)")                                 printf '%s\n' "claude-opus-5-5-low" ;;
+    "claude opus 5.5 (medium)")                              printf '%s\n' "claude-opus-5-5-medium" ;;
+    "claude opus 5.5 (high)")                                printf '%s\n' "claude-opus-5-5-high" ;;
+    "claude sonnet 5.5 (low)")                               printf '%s\n' "claude-sonnet-5-5-low" ;;
+    "claude sonnet 5.5 (medium)")                            printf '%s\n' "claude-sonnet-5-5-medium" ;;
+    "claude sonnet 5.5 (high)")                              printf '%s\n' "claude-sonnet-5-5-high" ;;
+    *)                                                       printf '%s\n' "$trimmed" ;;
+  esac
+}
+
+herdr_model_is_3p() {
+  local model="${1:-}"
+  grep -qiE '(claude|gpt|openai)' <<< "$model"
+}
+
+herdr_model_supports_effort() {
+  # Returns 0 only if standalone --effort is safe to pass with this model (not Orchestrator, and no effort suffix).
+  local model="${1:-}"
+  [[ -z "$model" ]] && return 1
+  if grep -qi 'orchestrator' <<< "$model"; then
+    return 1
+  fi
+  if grep -qiE '\((low|medium|high|xhigh|extra|max)\)$|-(low|medium|high|xhigh|max)$' <<< "$model"; then
+    return 1
+  fi
+  return 0
+}
+
+herdr_orchestrator_settings_json() {
+  # For Orchestrator sessions, pair top-tier planner with Gemini Helium (High) as fast executor without mutating settings.json.
+  local model="${1:-}"
+  local executor="${2:-gemini-helium-high}"
+  local lower
+  lower=$(tr '[:upper:]' '[:lower:]' <<< "$model")
+  case "$lower" in
+    gemini-pro-orchestrator-neon|"orchestrator (neon)")
+      printf '{"orchestrator":{"planner":"gemini-4-neon-high","executor":"%s"}}\n' "$executor"
+      ;;
+    gemini-pro-orchestrator|"orchestrator (carbon)")
+      printf '{"orchestrator":{"planner":"gemini-4-carbon-high","executor":"%s"}}\n' "$executor"
+      ;;
+    *)
+      printf '%s\n' ""
+      ;;
+  esac
+}
+
 # --- POSIX Atomic mkdir Locks (macOS + Linux safe, stale-PID recovery) ---
 
 herdr_lock_acquire() {
